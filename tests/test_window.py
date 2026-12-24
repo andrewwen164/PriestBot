@@ -24,6 +24,7 @@ def app(tmp_path, monkeypatch):
         root = tk.Tk()
     except tk.TclError:
         pytest.skip("no display")
+    monkeypatch.setattr(module.App, "_in_front", lambda self: True)  # no WoW here
     app = module.App(root)
     yield app
     app.close()
