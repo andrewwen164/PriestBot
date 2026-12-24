@@ -1,65 +1,120 @@
-from priestbot.engine import PriestEngine,Observation
+"""Single decisions, one rule at a time."""
+from dataclasses import replace
+
+import pytest
+
 from priestbot.config import Config
+from priestbot.engine import ShadowEngine
+from priestbot.protocol import ACTIONS, COOLDOWN_ACTIONS, State
+
+KEYS = {a: "x" for a in ACTIONS}
+FIGHT = State(hp=1, mana=1, target_hp=.9, target_exists=True, target_dead=False, target_attackable=True,
+              combat=True, shadowform=True, shield=None)
 
 
-def test_combat_rotation_and_kill():
-    c=Config(main_damage="wand", use_shield=True)
-    e=PriestEngine(c)
-    assert e.update(Observation(1,.95,0),0).action=="shield"  # new pre-pull policy
-    assert e.update(Observation(1,.95,1),2).action=="pain"
-    assert e.update(Observation(1,.80,1),4).action=="wand"
-    assert e.update(Observation(1,.70,.95),6).action is None
-    assert e.update(Observation(1,.70,.8),8).action is None
-    assert e.update(Observation(.4,.70,.65),10).action=="heal"
-    assert e.update(Observation(.8,.60,.55),12).action is None
-    assert e.update(Observation(.8,.60,.55),13.3).action is None  # pushback guard
-    assert e.update(Observation(.8,.60,.55),16.6).action=="wand"
-    assert e.update(Observation(.8,.60,0,target_dead=True),18.5).action=="next_target"
+def without(*names):
+    return frozenset(COOLDOWN_ACTIONS) - set(names)
 
 
-def test_low_mana_rests_without_drinking():
-    e=PriestEngine(Config())
-    r=e.update(Observation(.9,.17,0),0)
-    assert not r.stop and r.action is None and "mana" in r.reason.lower()
+def decide(state, keys=KEYS, cfg=None, now=100.0, engine=None):
+    return (engine or ShadowEngine(cfg or Config())).decide(state, keys, now)
 
 
-def test_drinking_enabled():
-    c=Config(enable_drink=True)
-    e=PriestEngine(c)
-    assert e.update(Observation(1,.18,0),0).action=="drink"
-    assert e.update(Observation(1,.60,0),2).action is None
-    assert e.update(Observation(1,.80,0),26).action=="next_target"
+@pytest.mark.parametrize("change, action", [
+    ({}, "mind_blast"),
+    ({"ready": without("mind_blast")}, "pain"),
+    ({"mana": .25}, "pain"),
+    ({"mana": .05}, "wand"),
+    ({"target_hp": .19}, "wand"),
+    ({"target_hp": .08}, "sw_death"),
+    ({"target_hp": .08, "hp": .55}, "wand"),
+    ({"hp": .45}, "shield"),
+    ({"hp": .45, "ready": without("shield")}, "mind_blast"),
+    ({"hp": .25, "ready": without("shield")}, "shadowform"),
+    ({"hp": .25, "ready": without("shield"), "shadowform": None}, "heal"),
+    ({"moving": True}, "pain"),
+    ({"gcd": True}, None),
+    ({"casting": True}, None),
+    ({"channeling": True, "hp": .2}, None),
+    ({"typing": True}, None),
+    ({"target_hp": .1, "wanding": True, "ready": without("sw_death")}, None),
+    ({"target_attackable": False}, "next_target"),
+    ({"combat": False, "mana": .2}, "drink"),
+    ({"combat": False, "mana": .2, "drinking": True}, None),
+    ({"combat": False, "hp": .4, "drinking": True}, "food"),
+    ({"combat": False, "shadowform": False}, "shadowform"),
+    ({"combat": False, "shadowform": None}, "shield"),
+])
+def test_priority(change, action):
+    assert decide(replace(FIGHT, **change)).action == action
 
 
-def test_health_emergency():
-    e=PriestEngine(Config())
-    assert e.update(Observation(.1,.05,0),0).stop
+def test_disabled_and_unbound_spells_are_skipped():
+    assert decide(FIGHT, cfg=Config(disabled=["mind_blast"])).action == "pain"
+    assert decide(FIGHT, keys={"mind_flay": "3"}).action == "mind_flay"
+    assert decide(replace(FIGHT, mana=.2, target_hp=.1), keys={"mind_flay": "3"}).action == "mind_flay"
 
 
-def test_stuck_target_skips():
-    c=Config(stuck_timeout_s=9, main_damage="wand", use_shield=True)
-    e=PriestEngine(c)
-    assert e.update(Observation(1,1,1),0).action=="shield"
-    assert e.update(Observation(1,.9,1),2).action=="pain"
-    assert e.update(Observation(1,.8,1),4).action=="wand"
-    assert e.update(Observation(1,.8,1),11).action=="clear_target"
+def test_one_press_until_the_game_reacts():
+    e = ShadowEngine(Config())
+    assert decide(FIGHT, engine=e).action == "mind_blast"
+    e.pressed("mind_blast", FIGHT, 100.0)
+    assert decide(FIGHT, engine=e, now=100.1).action is None
+    assert decide(replace(FIGHT, gcd=True), engine=e, now=100.2).reason == "Global cooldown"
+    # The cast ends together with the cooldown: the next spell goes out at once.
+    done = replace(FIGHT, success="mind_blast", success_seq=1, ready=without("mind_blast"))
+    assert decide(done, engine=e, now=101.6).action == "pain"
 
 
-def test_shield_recast_interval():
-    e=PriestEngine(Config(main_damage="wand", use_shield=True))
-    e.update(Observation(1,1,1),0)
-    e.update(Observation(1,.9,.95),2)
-    e.update(Observation(1,.8,.90),4)
-    # After shield 19s, should refresh; target HP progresses.
-    assert e.update(Observation(.8,.6,.70),20).action=="shield"
+def test_failed_spell_is_retried_quickly():
+    e = ShadowEngine(Config())
+    decide(FIGHT, engine=e)
+    e.pressed("mind_blast", FIGHT, 100.0)
+    failed = replace(FIGHT, error="failed", error_seq=1)
+    assert decide(failed, engine=e, now=100.1).action == "pain"
+    assert decide(failed, engine=e, now=100.5).action == "mind_blast"
 
 
-def test_wait_for_respawns_and_retry():
-    c=Config(max_failed_targets=2, respawn_wait_s=20, max_no_target_s=300)
-    e=PriestEngine(c)
-    assert e.update(Observation(1,1,0),0).action=="next_target"
-    assert e.update(Observation(1,1,0),2).action=="next_target"
-    assert e.update(Observation(1,1,0),4).action is None
-    assert e.update(Observation(1,1,0),20).action is None
-    assert e.update(Observation(1,1,0),25).action=="next_target"
-    assert e.update(Observation(1,1,0),301).stop
+def test_pain_is_recast_when_it_ends_or_is_resisted():
+    base = replace(FIGHT, ready=without("mind_blast", "devouring_plague"))
+    e = ShadowEngine(Config())
+    assert decide(base, engine=e).action == "pain"
+    e.pressed("pain", base, 100.0)
+    landed = replace(base, success="pain", success_seq=1)
+    assert decide(landed, engine=e, now=101.5).action == "mind_flay"
+    assert decide(replace(landed, target_hp=.8), engine=e, now=114).action == "mind_flay"
+    assert decide(replace(landed, target_hp=.7), engine=e, now=125.6).action == "pain"
+    e.pressed("pain", landed, 125.6)
+    resisted = replace(landed, target_hp=.7, success_seq=2, error="resist", error_seq=1)
+    assert decide(resisted, engine=e, now=127.2).action == "pain"
+
+
+def test_out_of_range_pull_moves_on_to_another_target():
+    e = ShadowEngine(Config())
+    calm = replace(FIGHT, combat=False, target_hp=1.0, ready=without("shield"))
+    assert decide(calm, engine=e).action == "mind_blast"
+    e.pressed("mind_blast", calm, 100.0)
+    assert decide(replace(calm, error="range", error_seq=1), engine=e, now=100.1).action == "next_target"
+
+
+def test_facing_error_turns_and_death_stops():
+    e = ShadowEngine(Config())
+    decide(FIGHT, engine=e)
+    e.pressed("mind_blast", FIGHT, 100.0)
+    assert decide(replace(FIGHT, error="facing", error_seq=1), engine=e, now=100.1).action == "turn"
+    assert decide(replace(FIGHT, player_dead=True)).stop
+
+
+def test_gives_up_on_a_target_that_does_not_lose_health():
+    e = ShadowEngine(Config())
+    stuck = replace(FIGHT, ready=frozenset(), wanding=True)
+    assert "next_target" in [decide(stuck, engine=e, now=100 + t).action for t in range(20)]
+
+
+def test_shadowform_is_not_toggled_off_by_a_late_update():
+    e = ShadowEngine(Config())
+    calm = replace(FIGHT, combat=False, shadowform=False)
+    assert decide(calm, engine=e).action == "shadowform"
+    e.pressed("shadowform", calm, 100.0)
+    late = replace(calm, success="shadowform", success_seq=1)
+    assert decide(late, engine=e, now=101.6).action != "shadowform"

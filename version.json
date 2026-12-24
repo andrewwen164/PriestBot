@@ -1,4 +1,4 @@
 {
-  "version": "0.26.0",
-  "description": "Full target-state telemetry: separate existence/death flags, 0.001% HP preservation and safe zero-HP handling. Retains v0.25.4 healing, Fortitude and Inner Fire."
+  "version": "1.0.0",
+  "description": "Level 40 Shadow rotation driven by the game's own global cooldown, cast and channel state."
 }

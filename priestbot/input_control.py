@@ -45,6 +45,7 @@ def press_game_key(key: str, allowed_processes: list[str]):
         raise RuntimeError("Game lost focus; no key was sent")
     from .keybindings import parse_binding
     import pydirectinput
+    pydirectinput.PAUSE = .02  # default is .1 s after every key event
     modifiers, base = parse_binding(key)
     # No scripted mouse movement, keyboard hook evasion, or injected DLLs.
     # Hold each modifier only for the discrete spell keypress. Always release it,
@@ -72,6 +73,7 @@ def hold_game_key(key: str, allowed_processes: list[str], *,
     from .keybindings import parse_binding
     import pydirectinput
     import time
+    pydirectinput.PAUSE = .02
     mods, base = parse_binding(key)
     if mods:
         raise ValueError('Movement binds must be single keys without modifiers')

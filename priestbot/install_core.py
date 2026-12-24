@@ -22,7 +22,7 @@ APP_NAME = "PriestBot"
 DEFAULT_WOW_ADDONS = r"C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns"
 SETTINGS_FILENAME = "install_settings.json"
 STATUS_FILENAME = "last_update_status.json"
-APP_VERSION = "0.26.0"
+APP_VERSION = "1.0.0"
 REQUIRED = {
     "launch.py", "requirements.txt", "run_windows.bat",
     "priestbot/__init__.py", "priestbot/app.py", "priestbot/install_core.py",
@@ -31,7 +31,7 @@ REQUIRED = {
 }
 ROOT_FILES = {
     "README.md", ".gitignore", "launch.py", "requirements.txt",
-    "run_windows.bat", "setup_windows.bat", "install_windows.bat",
+    "run_windows.bat", "install_windows.bat",
     "installer.py", "updater_runner.py", "version.json",
 }
 MAX_RELEASE_BYTES = 32 * 1024 * 1024
@@ -343,7 +343,7 @@ def create_desktop_shortcut(root: Path) -> None:
         "$link=$shell.CreateShortcut($shortcut);"
         "$link.TargetPath=" + ps_literal(str(root / "run_windows.bat")) + ";"
         "$link.WorkingDirectory=" + ps_literal(str(root)) + ";"
-        "$link.Description='PriestBot - private server companion';"
+        "$link.Description='PriestBot';"
         "$link.IconLocation=" + ps_literal(str(icon_path) + ",0") + ";"
         "$link.Save()"
     )

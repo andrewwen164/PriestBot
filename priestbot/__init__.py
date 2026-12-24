@@ -1,2 +1,2 @@
-"""PriestBot for permitted private server; vision candidates are read-only."""
-__version__ = "0.26.0"
+"""PriestBot: level 40 Shadow Priest rotation."""
+__version__ = "1.0.0"

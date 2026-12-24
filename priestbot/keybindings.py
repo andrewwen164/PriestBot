@@ -7,21 +7,22 @@ from __future__ import annotations
 import re
 
 ACTION_LABELS = {
-    "shield": "Power Word: Shield",
-    "heal": "Heal / Lesser Heal",
-    "renew": "Renew (self-cast HoT)",
-    "fortitude": "Power Word: Fortitude (self-buff)",
-    "inner_fire": "Inner Fire (self-buff)",
+    "mind_blast": "Mind Blast",
     "pain": "Shadow Word: Pain",
-    "smite": "Smite",
-    "mind_blast": "Mind Blast (opener)",
+    "mind_flay": "Mind Flay",
+    "devouring_plague": "Devouring Plague",
+    "vampiric_embrace": "Vampiric Embrace",
+    "sw_death": "Shadow Word: Death",
+    "shield": "Power Word: Shield",
+    "heal": "Flash Heal (emergency)",
+    "shadowform": "Shadowform",
+    "inner_fire": "Inner Fire",
+    "fortitude": "Power Word: Fortitude",
     "wand": "Shoot (wand)",
-    "melee": "Melee / Start Attack",
-    "drink": "Drink water",
-    "next_target": "Target next enemy",
-    "clear_target": "Clear target",
-    "move_forward": "Walk forward (hold)",
-    "turn_right": "Turn right (hold)",
+    "drink": "Drink",
+    "food": "Food",
+    "next_target": "Target nearest enemy",
+    "turn": "Turn right",
 }
 
 RESERVED = {"f6", "f7", "f8", "f9"}
@@ -63,22 +64,3 @@ def parse_binding(binding: str) -> tuple[tuple[str, ...], str]:
 def normalize_binding(binding: str) -> str:
     mods, base = parse_binding(binding)
     return "+".join((*mods, base))
-
-
-def validate_bindings(bindings: dict[str, str]) -> dict[str, str]:
-    """Normalize and validate each binding; reject collisions and reserved shortcuts."""
-    expected = set(ACTION_LABELS)
-    if set(bindings) != expected:
-        raise ValueError("Bindings must include exactly: " + ", ".join(ACTION_LABELS))
-    result: dict[str, str] = {}
-    seen: dict[str, str] = {}
-    for action in ACTION_LABELS:
-        try:
-            key = normalize_binding(bindings[action])
-        except ValueError as exc:
-            raise ValueError(f"Invalid key for {ACTION_LABELS[action]}: {exc}") from exc
-        if key in seen:
-            raise ValueError(f"'{key}' is assigned to both {seen[key]} and {ACTION_LABELS[action]}. Give each action a unique key.")
-        seen[key] = ACTION_LABELS[action]
-        result[action] = key
-    return result
