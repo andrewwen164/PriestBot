@@ -23,6 +23,8 @@ ACTION_LABELS = {
     "food": "Food",
     "next_target": "Target nearest enemy",
     "turn": "Turn right",
+    "last_target": "Target last target",
+    "interact": "Interact with target",
 }
 
 RESERVED = {"f6", "f7", "f8", "f9"}
@@ -64,3 +66,30 @@ def parse_binding(binding: str) -> tuple[tuple[str, ...], str]:
 def normalize_binding(binding: str) -> str:
     mods, base = parse_binding(binding)
     return "+".join((*mods, base))
+
+
+_WINDOWS_KEYS = {0xBD: "-", 0xBB: "=", 0xDB: "[", 0xDD: "]", 0xBA: ";", 0xDE: "'",
+                 0xBC: ",", 0xBE: ".", 0xBF: "/", 0xDC: "\\"}
+_KEYSYMS = {"minus": "-", "equal": "=", "bracketleft": "[", "bracketright": "]", "semicolon": ";",
+            "apostrophe": "'", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
+            "iso_left_tab": "tab"}
+
+
+def binding_from_event(keysym: str, keycode: int, state: int, windows: bool) -> str | None:
+    """Turn a tkinter key press into a binding, or None for a lone modifier.
+
+    Raises ValueError for keys the bot cannot press.
+    """
+    name = keysym.lower()
+    if name.startswith(("shift", "control", "alt", "caps", "win", "super", "meta")):
+        return None
+    # On Windows the key code ignores Shift, so Shift+1 stays "1" and not "!".
+    if windows and (48 <= keycode <= 57 or 65 <= keycode <= 90):
+        name = chr(keycode).lower()
+    elif windows and keycode in _WINDOWS_KEYS:
+        name = _WINDOWS_KEYS[keycode]
+    else:
+        name = _KEYSYMS.get(name, name)
+    mods = [mod for mod, on in (("ctrl", state & 0x4), ("alt", state & (0x20000 if windows else 0x8)),
+                                ("shift", state & 0x1)) if on]
+    return normalize_binding("+".join([*mods, name]))

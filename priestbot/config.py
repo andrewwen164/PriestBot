@@ -8,6 +8,18 @@ import shutil
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
 CONFIG_VERSION = 2
+OLD_NAME = "config.before-1.0.json"
+
+
+def old_extras(old: dict) -> dict:
+    """Looting and Discord settings from a 0.3x config, under their new names."""
+    renamed = {"loot": "enable_autoloot", "loot_money": "loot_take_money", "loot_quest": "loot_take_quest",
+               "loot_items": "loot_whitelist", "discord_alerts": "discord_death_alerts",
+               "discord_webhook": "discord_webhook_url"}
+    found = {new: old[name] for new, name in renamed.items() if name in old}
+    if isinstance(old.get("loot_quality"), dict):
+        found["loot_quality"] = [q for q in range(6) if old["loot_quality"].get(str(q)) is True]
+    return found
 
 
 @dataclass
@@ -30,6 +42,13 @@ class Config:
     rest_health_below: float = 0.50
     rest_until: float = 0.85
     pain_duration_s: float = 24.0  # 18 without Improved Shadow Word: Pain
+    loot: bool = True
+    loot_quality: list[int] = field(default_factory=lambda: [2, 3, 4, 5])  # green and better
+    loot_money: bool = True
+    loot_quest: bool = True
+    loot_items: list[str] = field(default_factory=list)  # always taken, whatever the quality
+    discord_alerts: bool = False
+    discord_webhook: str = ""  # a password: never log it
 
     @classmethod
     def from_dict(cls, data: dict) -> "Config":
@@ -37,6 +56,9 @@ class Config:
         if data.get("version") != CONFIG_VERSION:
             # Before 1.0 every other setting tuned a rotation that no longer exists.
             names = {"allowed_processes", "input_mode"}
+            extras = old_extras(data)
+            data = {**data, **extras}
+            names |= set(extras)
         cfg = cls(**{k: v for k, v in data.items() if k in names})
         cfg.version = CONFIG_VERSION
         if cfg.input_mode not in ("foreground", "background"):
@@ -49,7 +71,11 @@ class Config:
             return cls()
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("version") != CONFIG_VERSION:
-            shutil.copy2(path, path.with_name("config.before-1.0.json"))
+            shutil.copy2(path, path.with_name(OLD_NAME))
+        elif "loot" not in data and path.with_name(OLD_NAME).exists():
+            # 1.0.0 left the looting and Discord settings behind. Pick them up now.
+            old = json.loads(path.with_name(OLD_NAME).read_text(encoding="utf-8"))
+            data = {**old_extras(old), **data}
         return cls.from_dict(data)
 
     def save(self, path: Path = CONFIG_PATH) -> None:

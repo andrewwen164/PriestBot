@@ -10,6 +10,8 @@ from pathlib import Path
 from lupa import lua51
 import numpy as np
 
+from priestbot.loot import apply_rules
+
 ADDON = Path(__file__).resolve().parents[1] / "addons" / "PriestBridge" / "PriestBridge.lua"
 
 ENV = r"""
@@ -74,7 +76,7 @@ SLOT_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="]
 
 
 class Game:
-    def __init__(self, latency=.08, hide_cooldowns=False, hide_spell_ids=False, mob_damage=.02):
+    def __init__(self, latency=.08, hide_cooldowns=False, hide_spell_ids=False, mob_damage=.02, rules=None, loot=None, bags_full=False, drop_target=False):
         self.now, self.latency = 100.0, latency
         self.hide_cooldowns, self.hide_spell_ids = hide_cooldowns, hide_spell_ids
         self.mob_damage = mob_damage
@@ -93,10 +95,16 @@ class Game:
         self.early, self.clipped, self.kills = [], 0, 0
         self.dots = {}
         self.shield_until = 0.0
+        self.loot = loot            # items on every corpse: (name, quality) with "coin" for money
+        self.bags_full, self.drop_target = bags_full, drop_target
+        self.window = None          # the open loot window
+        self.corpse = None
+        self.taken, self.bad_interacts = [], 0
         self.lua = lua51.LuaRuntime(unpack_returned_tuples=True)
         self.lua.execute(ENV)
         self._api()
-        self.lua.execute(ADDON.read_text(encoding="utf-8"))
+        source = ADDON.read_text(encoding="utf-8")
+        self.lua.execute(apply_rules(source, rules) if rules else source)
         self.fire("ADDON_LOADED", "PriestBridge")
         self.fire("PLAYER_ENTERING_WORLD")
 
@@ -126,6 +134,10 @@ class Game:
         def binding(command):
             if command == "TARGETNEARESTENEMY":
                 return "TAB"
+            if command == "TARGETLASTTARGET":
+                return "G"
+            if command == "INTERACTTARGET":
+                return "F"
             if command.startswith("ACTIONBUTTON"):
                 return SLOT_KEYS[int(command[12:]) - 1]
             return None
@@ -146,6 +158,19 @@ class Game:
             return name if name in self.buffs else None
         g.AuraUtil.FindAuraByName = wrap(aura)
 
+        def slot_info(slot):
+            item = self.window[slot - 1]
+            if item is None:
+                return None
+            name, quality = item
+            return (1, name, 1, None, quality, False, name == "Quest Paw", None, None, name == "coin")
+        g.C_Timer = table({"After": wrap(lambda delay, fn: self.later(delay, fn))})
+        g.GetNumLootItems = wrap(lambda: len(self.window or ()))
+        g.GetLootSlotInfo = wrap(slot_info)
+        g.LootSlot = wrap(lambda slot: self.later(self.latency, lambda: self._take(slot)))
+        g.CloseLoot = wrap(self._close_loot)
+        g.SetCVar = wrap(lambda *_: None)
+
     # ---------------------------------------------------------------- playing
     def later(self, delay, fn):
         self.queue.append((self.now + delay, fn))
@@ -156,7 +181,34 @@ class Game:
             spell_id = self.lua.globals().SECRET
         self.fire(name, "player", "guid", spell_id)
 
+    def _take(self, slot):
+        if self.window and self.window[slot - 1] and not self.bags_full:
+            self.taken.append(self.window[slot - 1][0])
+            self.window[slot - 1] = None
+            self.fire("LOOT_SLOT_CLEARED", slot)
+
+    def _open_loot(self):
+        self.window, self.corpse = self.corpse, None
+        self.fire("LOOT_READY")
+        self.fire("LOOT_OPENED")
+
+    def _close_loot(self):
+        if self.window is not None:
+            self.window = None
+            self.fire("LOOT_CLOSED")
+
     def press(self, key):
+        if key == "g":
+            if not self.target:
+                self.target = True
+                self.fire("PLAYER_TARGET_CHANGED")
+            return
+        if key == "f":
+            if self.mob > 0:
+                self.bad_interacts += 1
+            elif self.corpse:
+                self.later(self.latency, self._open_loot)
+            return
         if key == "tab":
             if not (self.target and self.mob > 0):
                 self.target, self.mob, self.dots = True, 1.0, {}
@@ -228,6 +280,11 @@ class Game:
             if self.mob == 0:
                 self.kills += 1
                 self.combat = False
+                if self.loot:
+                    self.corpse = list(self.loot)
+                    if self.drop_target:
+                        self.target = False
+                        self.fire("PLAYER_TARGET_CHANGED")
                 if self.channel:
                     self._end_channel()
                 self._stop_wand()

@@ -10,11 +10,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
-PROTOCOL = 5
+PROTOCOL = 6
 ACTIONS = (
     "mind_blast", "pain", "mind_flay", "devouring_plague", "vampiric_embrace",
     "sw_death", "shield", "heal", "shadowform", "inner_fire", "fortitude",
-    "wand", "drink", "food", "next_target", "turn",
+    "wand", "drink", "food", "next_target", "turn", "last_target", "interact",
 )
 COOLDOWN_ACTIONS = ACTIONS[:11]
 ERRORS = (None, "range", "los", "facing", "failed", "resist", "mana")
@@ -29,7 +29,8 @@ FIELDS = (
     ("success_id", 5), ("success_seq", 4),
     ("error_id", 3), ("error_seq", 4),
     ("target_seq", 4),
-    ("key_index", 4), ("key_mods", 3), ("key_code", 6),
+    ("loot_open", 1), ("loot_blocked", 1), ("loot_seq", 4), ("loot_rules", 12),
+    ("key_index", 5), ("key_mods", 3), ("key_code", 6),
     ("checksum", 8),
 )
 KEYS = (
@@ -39,12 +40,12 @@ KEYS = (
     "tab", "space", "left", "right", "up", "down",
 )
 BOOLS = ("gcd", "casting", "channeling", "wanding", "combat", "typing", "moving",
-         "player_dead", "drinking", "eating")
+         "player_dead", "drinking", "eating", "loot_open", "loot_blocked")
 TRISTATES = ("target_exists", "target_dead", "target_attackable",
              "shadowform", "shield", "inner_fire", "fortitude")
-TILES_PER_ROW, TILE_COUNT, TILE, STEP, TILES_Y = 14, 28, 8, 10, 39
+TILES_PER_ROW, TILE_COUNT, TILE, STEP, TILES_Y = 14, 42, 8, 10, 39
 BAR_ROWS = {"hp": 14, "mana": 22, "target_hp": 30}
-STRIP_WIDTH, STRIP_HEIGHT = 160, 58
+STRIP_WIDTH, STRIP_HEIGHT = 160, 68
 
 
 class BridgeNotFound(RuntimeError):
@@ -81,6 +82,10 @@ class State:
     error: str | None = None
     error_seq: int = 0
     target_seq: int = 0
+    loot_open: bool = False
+    loot_blocked: bool = False  # an item would not go into the bags
+    loot_seq: int = 0           # changes each time a loot window closes
+    loot_rules: int = 0         # fingerprint of the loot rules the addon runs
     key_action: str = ACTIONS[0]
     key: str | None = None  # key bound to key_action, or None if none was found
 
@@ -161,6 +166,8 @@ def decode(rgb: np.ndarray, marker: Marker | None = None) -> tuple[State, Marker
         raise BridgeNotFound("The PriestBridge strip failed its check. Is something covering it?")
     if raw["version"] != PROTOCOL:
         raise BridgeNotFound("PriestBridge is a different version. Reinstall it, then type /reload.")
+    if raw["key_index"] >= len(ACTIONS):
+        raise BridgeNotFound("The PriestBridge strip could not be read.")
     values = {name: bool(raw[name]) for name in BOOLS}
     values |= {name: (None, False, True, None)[raw[name]] for name in TRISTATES}
     code, success = raw["key_code"], raw["success_id"]
@@ -175,6 +182,7 @@ def decode(rgb: np.ndarray, marker: Marker | None = None) -> tuple[State, Marker
         success_seq=raw["success_seq"],
         error=ERRORS[raw["error_id"]] if raw["error_id"] < len(ERRORS) else None,
         error_seq=raw["error_seq"], target_seq=raw["target_seq"],
+        loot_seq=raw["loot_seq"], loot_rules=raw["loot_rules"],
         key_action=ACTIONS[raw["key_index"]], key=key,
     ), m
 

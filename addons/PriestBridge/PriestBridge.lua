@@ -1,21 +1,28 @@
--- PriestBridge v1.0.0: draws game state as a small strip of pixels for PriestBot.
--- Display only. It presses nothing, targets nothing and reads no restricted value:
--- anything the client marks secret is reported as "unknown".
+-- PriestBridge v1.1.0: draws game state as a small strip of pixels for PriestBot.
+-- It presses no keys, targets nothing and reads no restricted value: anything the
+-- client marks secret is reported as "unknown". The one thing it does besides
+-- drawing is pick items from an open loot window, following the rules below.
 --
 -- The strip holds three marker squares, three native status bars (health, mana,
--- target health) and two rows of tiles. Each tile carries three bits, one per
+-- target health) and three rows of tiles. Each tile carries three bits, one per
 -- colour channel, fully on or fully off. FIELDS below must match
 -- priestbot/protocol.py; tests/test_addon.py checks that they do.
 
-local PROTOCOL = 5
+-- PriestBot replaces this block with your loot rules when it installs the addon.
+-- LOOT_RULES_BEGIN
+local LOOT = {enabled = false, signature = 0, money = true, quest = true,
+              quality = {}, ids = {}, names = {}, contains = {}, patterns = {}}
+-- LOOT_RULES_END
+
+local PROTOCOL = 6
 local GCD_SECONDS = 1.5
-local TILES_PER_ROW, TILE_COUNT, TILE, STEP = 14, 28, 8, 10
+local TILES_PER_ROW, TILE_COUNT, TILE, STEP = 14, 42, 8, 10
 
 -- Index in this list = the action number sent to PriestBot (starting at 0).
 local ACTIONS = {
     'mind_blast', 'pain', 'mind_flay', 'devouring_plague', 'vampiric_embrace',
     'sw_death', 'shield', 'heal', 'shadowform', 'inner_fire', 'fortitude',
-    'wand', 'drink', 'food', 'next_target', 'turn',
+    'wand', 'drink', 'food', 'next_target', 'turn', 'last_target', 'interact',
 }
 local COOLDOWN_ACTIONS = 11 -- the first 11 are spells with a "ready" bit
 local ACTION_INDEX = {}
@@ -49,7 +56,8 @@ local FIELDS = {
     {'success_id', 5}, {'success_seq', 4},
     {'error_id', 3}, {'error_seq', 4},
     {'target_seq', 4},
-    {'key_index', 4}, {'key_mods', 3}, {'key_code', 6},
+    {'loot_open', 1}, {'loot_blocked', 1}, {'loot_seq', 4}, {'loot_rules', 12},
+    {'key_index', 5}, {'key_mods', 3}, {'key_code', 6},
     {'checksum', 8},
 }
 -- Position in this list = key_code. 0 means "no key found".
@@ -207,6 +215,8 @@ local function scanKeys()
     end
     keys.next_target = keyFor('TARGETNEARESTENEMY')
     keys.turn = keyFor('TURNRIGHT')
+    keys.last_target = keyFor('TARGETLASTTARGET')
+    keys.interact = keyFor('INTERACTTARGET')
     foundKeys, foundSpells, keysDirty = keys, spells, false
 end
 
@@ -350,6 +360,85 @@ function handlers.UNIT_COMBAT(unit, what, _, _, school)
         report('resist')
     end
 end
+
+---------------------------------------------------------------------------
+-- Looting: when a loot window opens, take what the rules allow and close it
+---------------------------------------------------------------------------
+local lootOpen, lootBlocked, lootSeq = false, false, 0
+do
+    local started, waitingFor, visit = false, nil, 0
+
+    local function wanted(slot)
+        local ok, _, name, _, currency, quality, locked, quest, _, _, coin = pcall(GetLootSlotInfo, slot)
+        if not ok or secret(name) or type(name) ~= 'string' or secret(locked) or locked then return false end
+        if (not secret(coin) and coin) or (not secret(currency) and currency) then return LOOT.money end
+        if not secret(quest) and quest then return LOOT.quest end
+        local low = string.lower(name)
+        if LOOT.names[low] then return true end
+        for _, text in ipairs(LOOT.contains) do
+            if string.find(low, text, 1, true) then return true end
+        end
+        for _, pattern in ipairs(LOOT.patterns) do
+            local valid, found = pcall(string.find, name, pattern)
+            if valid and found then return true end
+        end
+        if next(LOOT.ids) then
+            local got, link = read(GetLootSlotLink, slot)
+            local id = got and type(link) == 'string' and tonumber(string.match(link, 'item:(%d+)'))
+            if id and LOOT.ids[id] then return true end
+        end
+        return not secret(quality) and LOOT.quality[quality or -1] == true
+    end
+    local function takeNext()
+        local ok, count = read(GetNumLootItems)
+        for slot = 1, ok and type(count) == 'number' and count or 0 do
+            if wanted(slot) then
+                waitingFor = slot
+                local thisVisit = visit
+                pcall(LootSlot, slot)
+                C_Timer.After(1.5, function()
+                    if visit == thisVisit and waitingFor == slot then
+                        lootBlocked = true -- most likely the bags are full
+                        pcall(CloseLoot)
+                    end
+                end)
+                return
+            end
+        end
+        pcall(CloseLoot)
+    end
+    local function later(delay)
+        local thisVisit = visit
+        C_Timer.After(delay, function()
+            if visit == thisVisit and not waitingFor then takeNext() end
+        end)
+    end
+    local function opened()
+        lootOpen = true
+        if LOOT.enabled and not started then
+            started = true
+            later(.15)
+        end
+    end
+    handlers.LOOT_READY, handlers.LOOT_OPENED = opened, opened
+    function handlers.LOOT_SLOT_CLEARED(slot)
+        if waitingFor and slot == waitingFor then
+            waitingFor = nil
+            later(.15)
+        end
+    end
+    function handlers.LOOT_BIND_CONFIRM(slot)
+        if LOOT.enabled and slot == waitingFor and type(ConfirmLootSlot) == 'function' then
+            pcall(ConfirmLootSlot, slot)
+        end
+    end
+    function handlers.LOOT_CLOSED()
+        if lootOpen then lootSeq = (lootSeq + 1) % 16 end
+        lootOpen, started, waitingFor, visit = false, false, nil, visit + 1
+    end
+    function handlers.BAG_UPDATE_DELAYED() lootBlocked = false end
+end
+
 local function markKeysDirty() keysDirty = true end
 for _, name in ipairs({'UPDATE_BINDINGS', 'ACTIONBAR_SLOT_CHANGED', 'ACTIONBAR_PAGE_CHANGED',
     'UPDATE_BONUS_ACTIONBAR', 'UPDATE_SHAPESHIFT_FORM', 'UPDATE_MACROS', 'SPELLS_CHANGED'}) do
@@ -359,6 +448,8 @@ function handlers.PLAYER_ENTERING_WORLD()
     casting, channeling, moving = false, false, false
     loadNames()
     keysDirty = true
+    -- WoW's own Auto Loot would take everything before the rules apply.
+    if LOOT.enabled then pcall((C_CVar and C_CVar.SetCVar) or SetCVar, 'autoLootDefault', '0') end
 end
 
 ---------------------------------------------------------------------------
@@ -392,7 +483,7 @@ end
 -- Drawing
 ---------------------------------------------------------------------------
 local ROOT = CreateFrame('Frame', 'PriestBridgeFrame', UIParent)
-ROOT:SetSize(160, 58)
+ROOT:SetSize(160, 68)
 ROOT:SetFrameStrata('TOOLTIP')
 local CORNERS = {
     bottomright = {'BOTTOMRIGHT', -12, 12}, bottomleft = {'BOTTOMLEFT', 12, 12},
@@ -478,6 +569,8 @@ local function collect()
     end
     v.success_id, v.success_seq = successId, successSeq
     v.error_id, v.error_seq, v.target_seq = errorId, errorSeq, targetSeq
+    v.loot_open, v.loot_blocked = flag(lootOpen), flag(lootBlocked)
+    v.loot_seq, v.loot_rules = lootSeq, LOOT.signature
     local key = foundKeys[ACTIONS[keyPage + 1]]
     v.key_index, v.key_mods, v.key_code = keyPage, key and key.mods or 0, key and key.code or 0
     return v
@@ -553,6 +646,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.0.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.1.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

@@ -18,9 +18,10 @@ from .protocol import State
 
 OFFENSIVE = {"mind_blast", "pain", "mind_flay", "devouring_plague",
              "vampiric_embrace", "sw_death", "wand"}
-NEEDS_STANDING = {"mind_blast", "mind_flay", "heal", "wand", "drink", "food"}
+NEEDS_STANDING = {"mind_blast", "mind_flay", "heal", "wand", "drink", "food", "interact"}
 # How long the game gets to react to a press before it counts as ignored.
-REACTION_S = {"next_target": .4, "wand": 1.5, "drink": 2.5, "food": 2.5, "turn": .3}
+REACTION_S = {"next_target": .4, "wand": 1.5, "drink": 2.5, "food": 2.5, "turn": .3,
+              "last_target": .6, "interact": 2.0}
 DEFAULT_REACTION_S = .8
 # Only used if the client hides which spell went off, so the addon cannot time it.
 HIDDEN_COOLDOWN_S = {"mind_blast": 8, "devouring_plague": 24, "vampiric_embrace": 30,
@@ -30,6 +31,7 @@ STUCK_S = 15.0
 NO_TARGET_STOP_S = 300.0
 MAX_IGNORED = 10
 MAX_TURNS = 8
+LOOT_GIVE_UP_S = 15.0
 NEVER = float("-inf")
 
 
@@ -66,6 +68,8 @@ class ShadowEngine:
         self.no_target_since: float | None = None
         self.target_lost_at = NEVER
         self.had_target = False
+        self.killed_at = NEVER               # a corpse is waiting to be looted
+        self.loot_tries = 0
         self._new_target(0.0, 1.0)
 
     def _new_target(self, now: float, hp: float) -> None:
@@ -146,6 +150,11 @@ class ShadowEngine:
         if old is None:
             self._new_target(now, s.target_hp)
             return
+        if self.pulled and (s.target_dead or s.target_exists is False):
+            self.pulled = False
+            self.killed_at, self.loot_tries = now, 0
+        if s.loot_seq != old.loot_seq:
+            self.killed_at = NEVER  # looted
         if s.target_seq != old.target_seq:
             self._new_target(now, s.target_hp)
             self.skip_seq = None
@@ -162,8 +171,10 @@ class ShadowEngine:
         b = p.before
         if s.error_seq != b.error_seq:
             return True
-        if p.action == "next_target":
+        if p.action in ("next_target", "last_target"):
             return s.target_seq != b.target_seq
+        if p.action == "interact":
+            return s.loot_open or s.loot_seq != b.loot_seq or s.combat
         if p.action == "drink":
             return s.drinking or s.combat
         if p.action == "food":
@@ -193,6 +204,8 @@ class ShadowEngine:
             self._lock(p.action, now + (5 if count < 3 else 120))
         elif p.action == "wand":
             self._lock("wand", now + 5)  # a second press could switch it off
+        elif p.action in ("last_target", "interact"):
+            self.loot_tries += 1
         elif p.action != "turn":
             self.ignored += 1
             self._lock(p.action, now + 1)
@@ -233,7 +246,7 @@ class ShadowEngine:
                 return rescue
         else:
             self.healing = False
-            prep = self._prepare(s, can)
+            prep = self._loot(s, can, now) or self._prepare(s, can)
             if prep:
                 return prep
         if not live:
@@ -276,6 +289,22 @@ class ShadowEngine:
                 return Decision("shadowform", "Leaving Shadowform to heal")
         return None
 
+    def _loot(self, s: State, can, now: float) -> Decision | None:
+        """Loot the last kill if it is close enough. Never walks to it."""
+        if s.loot_open:
+            return Decision(None, "Looting") if now - self.killed_at < LOOT_GIVE_UP_S else None
+        if (not self.cfg.loot or not s.loot_rules or s.loot_blocked or self.loot_tries >= 2
+                or now - self.killed_at > LOOT_GIVE_UP_S):
+            self.killed_at = NEVER
+            return None
+        if s.target_exists and s.target_dead:
+            if can("interact"):
+                return Decision("interact", "Looting")
+        elif s.target_exists is False and can("last_target") and can("interact"):
+            return Decision("last_target", "Selecting the corpse to loot")
+        self.killed_at = NEVER  # something alive is selected, or a key is missing
+        return None
+
     def _prepare(self, s: State, can) -> Decision | None:
         """Out of combat: rest first, then buffs."""
         cfg = self.cfg
@@ -298,7 +327,7 @@ class ShadowEngine:
         return None
 
     def _search(self, s: State, can, now: float) -> Decision:
-        if s.combat and now - self.target_lost_at < 1.5:
+        if s.combat and now - self.target_lost_at < (3 if now - self.killed_at < 3 else 1.5):
             return Decision(None, "Target down, checking whether combat is over")
         if now - self.no_target_since > NO_TARGET_STOP_S:
             return Decision(None, "No enemy found for five minutes", stop=True)

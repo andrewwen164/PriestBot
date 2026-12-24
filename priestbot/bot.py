@@ -9,6 +9,7 @@ from .config import Config
 from .engine import ShadowEngine
 from .keybindings import ACTION_LABELS, normalize_binding
 from .protocol import ACTIONS, BridgeNotFound, State
+from .setup_check import Setup
 
 POLL_S = .04
 FROZEN_S = 2.0      # the addon changes its heartbeat about 30 times a second
@@ -19,9 +20,9 @@ TURN_S = .2
 class KeyMap:
     """Keys the addon found on the action bars, plus any typed in by hand."""
 
-    def __init__(self, manual: dict[str, str]):
-        self.manual = dict(manual)
-        self.found: dict[str, str | None] = {}
+    def __init__(self, manual: dict[str, str], found: dict[str, str | None] | None = None):
+        self.manual = manual  # shared with the settings, so a change applies at once
+        self.found: dict[str, str | None] = dict(found or {})
 
     def learn(self, state: State) -> None:
         key = state.key
@@ -51,15 +52,18 @@ class Bot:
     def __init__(self, cfg: Config, read: Callable[[], State], send: Callable[[str, str], None],
                  focused: Callable[[], bool], emit: Callable[[str, object], None],
                  live: bool, stop: threading.Event | None = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 found: dict[str, str | None] | None = None):
         self.read, self.send, self.focused, self.emit = read, send, focused, emit
         self.live, self.clock = live, clock
         self.stop = stop or threading.Event()
         self.engine = ShadowEngine(cfg)
-        self.keys = KeyMap(cfg.keys)
+        self.keys = KeyMap(cfg.keys, found)
         self.announced = False
+        self.bags_full = False
         self.suggested: str | None = None
         self.lost_since: float | None = None
+        self.lost_logged = False
         self.beat: int | None = None
         self.beat_at = 0.0
 
@@ -78,7 +82,7 @@ class Bot:
         """One look at the game and at most one key. False means stop."""
         if not self.focused():
             self.lost_since = None
-            return self._pause("WoW is not the active window")
+            return self._pause("click on the WoW window to continue")
         try:
             state = self.read()
         except BridgeNotFound as exc:
@@ -103,7 +107,12 @@ class Bot:
             if self.live and "next_target" not in keys:
                 self.emit("log", "Bind a key to Target Nearest Enemy, or the bot cannot pick targets.")
         decision = self.engine.decide(state, keys, now)
+        if state.loot_blocked and not self.bags_full:
+            self.emit("log", "An item did not fit. Your bags are probably full, so looting is paused.")
+        self.bags_full = state.loot_blocked
         if decision.stop:
+            if state.player_dead and self.live:
+                self.emit("died", None)
             self.emit("log", "Stopped: " + decision.reason)
             self.emit("status", "Stopped: " + decision.reason)
             return False
@@ -127,10 +136,52 @@ class Bot:
     def _lost(self, reason: str) -> bool:
         now = self.clock()
         if self.lost_since is None:
-            self.lost_since = now
+            self.lost_since, self.lost_logged = now, False
+        if now - self.lost_since > 1 and not self.lost_logged:
+            self.lost_logged = True
             self.emit("log", reason)
         if now - self.lost_since > LOST_STOP_S:
             self.emit("log", "Stopped: the addon strip did not come back")
             self.emit("status", "Stopped: the addon strip did not come back")
             return False
         return self._pause(reason)
+
+
+class Watcher:
+    """While the bot is idle, checks whether WoW and the addon are ready."""
+
+    def __init__(self, cfg: Config, read: Callable[[], State], game_open: Callable[[], bool],
+                 addon_current: Callable[[], bool], loot_rules: Callable[[], int],
+                 clock: Callable[[], float] = time.monotonic):
+        self.read, self.game_open, self.addon_current = read, game_open, addon_current
+        self.loot_rules, self.clock = loot_rules, clock
+        self.keys = KeyMap(cfg.keys)
+        self.setup = Setup()
+        self.state: State | None = None
+        self.checked_at = float("-inf")
+        self.beat: int | None = None
+        self.beat_at = 0.0
+
+    def look(self) -> float:
+        """Update `setup` and `state`. Returns how long to wait before looking again."""
+        now = self.clock()
+        game, addon = self.setup.game_open, self.setup.addon_current
+        if now - self.checked_at >= 2:
+            self.checked_at = now
+            game, addon = self.game_open(), self.addon_current()
+        try:
+            state = self.read()
+            if state.heartbeat != self.beat:
+                self.beat, self.beat_at = state.heartbeat, now
+            elif now - self.beat_at > FROZEN_S:
+                raise BridgeNotFound("The addon strip stopped updating")
+        except BridgeNotFound as exc:
+            self.state = None
+            self.keys.found.clear()
+            self.setup = Setup(game, addon, str(exc))
+            return 1.5  # searching the whole desktop is slow, so do it rarely
+        self.state = state
+        self.keys.learn(state)
+        self.setup = Setup(True, addon, None, self.keys.all() if self.keys.complete else None,
+                           state.loot_rules == self.loot_rules())
+        return .08
