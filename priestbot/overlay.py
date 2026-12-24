@@ -44,16 +44,18 @@ class Overlay:
         ui.Button(top, "Hide  F7", hide, ui.CARD, 8, 24).pack(side="right")
         name = ui.label(top, "PriestBot", 9, ui.MUTED, True)
         name.pack(side="left", fill="x", expand=True)
-        self.status = ui.label(page, "", 11, bold=True, wrap=WIDTH - 24)
-        self.status.pack(fill="x")
-        self.hint = ui.label(page, "", 9, ui.MUTED, wrap=WIDTH - 24)
-        self.hint.pack(fill="x", pady=(0, ui.px(5)))
         self.start = ui.Button(page, "", start, ui.GREEN, 11, 38)
         self.mode = ui.Button(page, "", mode, ui.CARD, 9, 28)
         self.record = ui.Button(page, "", record, ui.PURPLE, 9, 30)
         self.patrol = ui.Button(page, "", patrol, ui.CARD, 9, 30)
         for button in (self.start, self.mode, self.record, self.patrol):
             button.pack(fill="x", pady=(ui.px(3), 0))
+        # Below the buttons, so that longer text never moves them under the mouse.
+        self.status = ui.label(page, "", 10, bold=True, wrap=WIDTH - 24)
+        self.status.pack(fill="x", pady=(ui.px(6), 0))
+        self.hint = ui.label(page, "", 9, ui.MUTED, wrap=WIDTH - 24)
+        self.hint.pack(fill="x")
+        tk.Frame(page, bg=ui.BG, width=ui.px(WIDTH - 20)).pack()  # keeps the width the same
         for widget in (page, top, name, self.status, self.hint):
             widget.configure(cursor="fleur")
             widget.bind("<Button-1>", self._grab)
