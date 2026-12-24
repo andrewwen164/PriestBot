@@ -105,6 +105,8 @@ def test_a_covered_strip_sends_nothing():
 def test_loot_and_discord_settings_come_back_from_the_backup(tmp_path):
     """1.0.0 dropped them, but kept a copy of the old file."""
     old = {"enable_autoloot": True, "loot_whitelist": ["Linen Cloth"], "loot_quality": {"0": False, "1": False, "2": True},
+           "enable_sector_search": True, "enable_movement": False, "use_well_fed": True,
+           "patrol_route": {"points": [{"x": 1.5, "y": 2, "map_id": 4097, "facing": 1}, {"x": 9, "y": 2, "map_id": 4097}]},
            "discord_death_alerts": True, "discord_webhook_url": "secret", "keys": {"pain": "3"}}
     (tmp_path / "config.before-1.0.json").write_text(json.dumps(old))
     path = tmp_path / "config.json"
@@ -112,6 +114,8 @@ def test_loot_and_discord_settings_come_back_from_the_backup(tmp_path):
     cfg = Config.load(path)
     assert (cfg.loot, cfg.loot_items, cfg.loot_quality) == (True, ["Linen Cloth"], [2])
     assert (cfg.discord_alerts, cfg.discord_webhook, cfg.heal_below, cfg.keys) == (True, "secret", .4, {})
+    assert (cfg.search, cfg.walk, cfg.patrol, cfg.stat_food) == (True, False, False, True)
+    assert cfg.route == {"map": 1, "points": [[1.5, 2], [9, 2]]}
     cfg.loot_items = []
     cfg.save(path)
     assert Config.load(path).loot_items == []  # only once
@@ -141,20 +145,27 @@ def test_installed_addon_must_have_the_current_rules(tmp_path):
     assert not addon_is_current(root)
 
 
+STILL = Config(loot=False, search=False, walk=False)
+
+
 def test_setup_checklist():
     keys = dict.fromkeys(ACTIONS, "x")
-    assert next_step(steps(Setup(), [])).title == "Open WoW"
-    assert next_step(steps(Setup(True, False, "gone"), [])).command == "install_addon"
-    assert "/reload" in next_step(steps(Setup(True, True, "gone"), [])).detail
-    assert [s.state for s in steps(Setup(True, True, None, keys), [], True)] == [DONE] * 3
-    assert steps(Setup(True, True, None, keys, False), [])[1].state == WARNING
+    assert next_step(steps(Setup(), STILL)).title == "Open WoW"
+    assert next_step(steps(Setup(True, False, "gone"), STILL)).command == "install_addon"
+    assert "/reload" in next_step(steps(Setup(True, True, "gone"), STILL)).detail
+    assert [s.state for s in steps(Setup(True, True, None, keys), Config(search=False, walk=False))] == [DONE] * 3
+    assert steps(Setup(True, True, None, keys, False), STILL)[1].state == WARNING
     del keys["shadowform"]
-    assert "Shadowform" in steps(Setup(True, True, None, keys), [])[2].title
-    assert steps(Setup(True, True, None, keys), ["shadowform"])[2].state == DONE
+    assert "Shadowform" in steps(Setup(True, True, None, keys), STILL)[2].title
+    assert steps(Setup(True, True, None, keys), Config(loot=False, search=False, walk=False, disabled=["shadowform"]))[2].state == DONE
     keys = {a: "x" for a in ACTIONS if a != "interact"}
-    assert "Interact" in steps(Setup(True, True, None, keys), [], True)[2].detail
+    assert "Interact" in steps(Setup(True, True, None, keys), Config(search=False, walk=False))[2].detail
+    keys = {a: "x" for a in ACTIONS if a != "forward"}
+    assert "Move Forward" in steps(Setup(True, True, None, keys), Config())[2].detail
+    assert "nameplates" in steps(Setup(True, True, None, keys, True, False), Config())[3].title
+    assert next_step(steps(Setup(True, True, None, keys), Config(patrol=True))).command == "show_moving"
     del keys["next_target"]
-    assert steps(Setup(True, True, None, keys), [])[2].state == TODO
+    assert steps(Setup(True, True, None, keys), STILL)[2].state == TODO
 
 
 def test_watcher_collects_keys_and_notices_a_lost_addon():

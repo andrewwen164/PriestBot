@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import Config
 from .install_core import load_settings, rendered_addon
 from .keybindings import ACTION_LABELS
 
@@ -28,6 +29,7 @@ class Setup:
     problem: str | None = "not checked yet"
     keys: dict[str, str] | None = None  # None until the addon has sent them all
     rules_loaded: bool = True  # WoW runs the current loot rules
+    nameplates: bool | None = None
 
 
 def addon_is_current(root: Path) -> bool:
@@ -39,7 +41,19 @@ def addon_is_current(root: Path) -> bool:
         return False
 
 
-def steps(s: Setup, disabled: list[str], loot: bool = False) -> list[Step]:
+def _needed_keys(cfg: Config) -> dict[str, str]:
+    """Keys that have nothing to do with spells, by their name in WoW's key bindings."""
+    keys = {}
+    if cfg.loot:
+        keys |= {"last_target": "Target Last Target", "interact": "Interact With Target"}
+    if cfg.search or cfg.walk or cfg.patrol:
+        keys |= {"turn_left": "Turn Left", "turn": "Turn Right"}
+    if cfg.walk or cfg.patrol:
+        keys |= {"forward": "Move Forward"}
+    return {action: name for action, name in keys.items() if action not in cfg.disabled}
+
+
+def steps(s: Setup, cfg: Config) -> list[Step]:
     working = s.problem is None
     game = (Step("WoW is open", "", DONE) if s.game_open or working else
             Step("Open WoW", "Log in to your priest and keep the game window visible.", TODO))
@@ -61,10 +75,9 @@ def steps(s: Setup, disabled: list[str], loot: bool = False) -> list[Step]:
     if not working or s.keys is None:
         keys = Step("Find your spell keys", "This happens by itself once the addon is working.", WAITING)
     else:
-        missing = [a for a in CORE_SPELLS if a not in s.keys and a not in disabled]
-        needed = {"last_target": "Target Last Target", "interact": "Interact With Target"} if loot else {}
-        no_loot = [name for action, name in needed.items() if action not in s.keys]
-        if "next_target" not in s.keys and "next_target" not in disabled:
+        missing = [a for a in CORE_SPELLS if a not in s.keys and a not in cfg.disabled]
+        no_key = [name for action, name in _needed_keys(cfg).items() if action not in s.keys]
+        if "next_target" not in s.keys and "next_target" not in cfg.disabled:
             keys = Step("Set a target key", "WoW needs a key for Target Nearest Enemy, usually Tab.",
                         TODO, "Open spells", "show_spells")
         elif missing:
@@ -72,12 +85,18 @@ def steps(s: Setup, disabled: list[str], loot: bool = False) -> list[Step]:
                                  + [ACTION_LABELS[missing[-1]]])
             keys = Step(f"No key for {names}", "Put it on an action bar slot that has a key. The bot skips it until then.",
                         WARNING, "Open spells", "show_spells")
-        elif no_loot:
-            keys = Step("Set the looting keys", f"In WoW's key bindings, choose a key for {' and '.join(no_loot)}.",
+        elif no_key:
+            keys = Step("Some keys are missing", f"In WoW's key bindings, choose a key for {', '.join(no_key)}.",
                         WARNING, "Open spells", "show_spells")
         else:
             keys = Step("Your spell keys were found", "", DONE)
-    return [game, addon, keys]
+    items = [game, addon, keys]
+    if working and s.nameplates is False and (cfg.walk or cfg.patrol):
+        items.append(Step("Show enemy nameplates", "Press V in WoW. PriestBot needs them to see where to walk.", WARNING))
+    if cfg.patrol and not cfg.route:
+        items.append(Step("Record a patrol route", "Patrol is on, but there is no route yet.",
+                          TODO, "Open Moving", "show_moving"))
+    return items
 
 
 def next_step(items: list[Step]) -> Step | None:

@@ -12,34 +12,37 @@ cooldown. The engine follows three rules:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import hypot
+from typing import Callable
 
+from . import patrol
 from .config import Config
+from .movement import LOOK_ANGLE, LOOKS, Decision, Mover
 from .protocol import State
 
 OFFENSIVE = {"mind_blast", "pain", "mind_flay", "devouring_plague",
              "vampiric_embrace", "sw_death", "wand"}
 NEEDS_STANDING = {"mind_blast", "mind_flay", "heal", "wand", "drink", "food", "interact"}
 # How long the game gets to react to a press before it counts as ignored.
-REACTION_S = {"next_target": .4, "wand": 1.5, "drink": 2.5, "food": 2.5, "turn": .3,
+REACTION_S = {"next_target": .4, "wand": 1.5, "drink": 2.5, "food": 2.5,
               "last_target": .6, "interact": 2.0}
 DEFAULT_REACTION_S = .8
 # Only used if the client hides which spell went off, so the addon cannot time it.
 HIDDEN_COOLDOWN_S = {"mind_blast": 8, "devouring_plague": 24, "vampiric_embrace": 30,
-                     "sw_death": 18, "shield": 4}
+                     "sw_death": 18, "shield": 4, "psychic_scream": 30}
 WEAKENED_SOUL_S = 15.0
 STUCK_S = 15.0
 NO_TARGET_STOP_S = 300.0
 MAX_IGNORED = 10
 MAX_TURNS = 8
 LOOT_GIVE_UP_S = 15.0
+MAX_UNREACHABLE = 12      # in a row, then something is wrong
+WALKING_TAB_S = .75       # how often to look for enemies while walking
+PATROL_LOOK_YARDS = 60.0  # then stop and look all around
+POSITION_WAIT_S = 8.0
+EAT_S = 12.0              # sitting time a stat food needs, with a margin
+MOVES = ("turn", "turn_left", "jump")
 NEVER = float("-inf")
-
-
-@dataclass(frozen=True)
-class Decision:
-    action: str | None
-    reason: str
-    stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,8 +53,22 @@ class Press:
 
 
 class ShadowEngine:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, look: Callable[[], float | None] | None = None):
+        """`look` finds the target on the screen. Without it the character stays put."""
         self.cfg = config
+        self.can_move = look is not None
+        self.mover = Mover(look or (lambda: None))
+        self.follower: patrol.Follower | None = None
+        self.patrolling = False              # walking the route right now
+        self.walked, self.walked_from = 0.0, None
+        self.no_pose_since: float | None = None
+        self.looks_left = LOOKS
+        self.unreachable = 0
+        self.walking = False                 # the last decision held the forward key
+        self.stopped_walking_at = NEVER
+        self.far_until = NEVER               # the game said "out of range"
+        self.passed_over = 0                 # targets skipped for one that attacks us
+        self.fed_tries, self.fed_at = 0, NEVER
         self.last: State | None = None
         self.pending: Press | None = None
         self.last_press: Press | None = None
@@ -77,6 +94,8 @@ class ShadowEngine:
         self.pain_until = NEVER
         self.turns = 0
         self.want_turn = False
+        self.far_until = NEVER
+        self.mover.new_target()
         self.los_errors = 0
         self.offense_after = NEVER
         self.progress_at = now
@@ -85,11 +104,14 @@ class ShadowEngine:
     def pause(self) -> None:
         """Forget the press in flight, for example after the window lost focus."""
         self.pending = None
+        self.walking = False
+        self.mover.halt()
 
     def pressed(self, action: str, state: State, now: float) -> None:
         """Tell the engine that a key really was sent."""
-        self.pending = self.last_press = Press(action, now, state)
-        if action == "turn":
+        if action not in MOVES:
+            self.pending = self.last_press = Press(action, now, state)
+        if self.want_turn and action in ("turn", "turn_left"):
             self.turns += 1
             self.want_turn = False
 
@@ -110,7 +132,7 @@ class ShadowEngine:
             self._lock(action, now + HIDDEN_COOLDOWN_S[action])
         if action in OFFENSIVE:
             self.pulled = True
-            self.los_errors = 0
+            self.los_errors = self.unreachable = 0
         if action == "pain":
             self.pain_until = now + self.cfg.pain_duration_s
         elif action == "shield":
@@ -131,6 +153,8 @@ class ShadowEngine:
         elif s.error in ("range", "los", "facing") and action in OFFENSIVE:
             if s.error == "facing" and self.turns < MAX_TURNS:
                 self.want_turn = True
+            elif not engaged and s.error == "range" and self._can_walk:
+                self.far_until = now + 1
             elif not engaged:
                 self._skip(s)
             elif s.error == "range":
@@ -179,8 +203,6 @@ class ShadowEngine:
             return s.drinking or s.combat
         if p.action == "food":
             return s.eating or s.combat
-        if p.action == "turn":
-            return False
         if p.action == "wand":
             return s.wanding
         return s.gcd or s.casting or s.channeling or s.success_seq != b.success_seq
@@ -206,7 +228,7 @@ class ShadowEngine:
             self._lock("wand", now + 5)  # a second press could switch it off
         elif p.action in ("last_target", "interact"):
             self.loot_tries += 1
-        elif p.action != "turn":
+        else:
             self.ignored += 1
             self._lock(p.action, now + 1)
         return False
@@ -214,13 +236,25 @@ class ShadowEngine:
     # --------------------------------------------------------------- decisions
     def decide(self, s: State, keys, now: float) -> Decision:
         """Pick the next key. `keys` holds the actions that have a key bound."""
+        decision = self._decide(s, keys, now)
+        if self.walking and not decision.walk:
+            self.stopped_walking_at = now
+            self.mover.halt()
+        self.walking = decision.walk
+        return decision
+
+    def _decide(self, s: State, keys, now: float) -> Decision:
+        self._can_turn = self.can_move and _plain(keys, "turn", "turn_left")
+        self._can_walk = self.cfg.walk and self._can_turn and _plain(keys, "forward")
         self._observe(s, now)
         if s.player_dead or s.hp <= 0:
             return Decision(None, "You died", stop=True)
         if s.typing:
             return Decision(None, "Waiting: a text box is open")
         if self._waiting_for_reaction(s, now):
-            return Decision(None, "Waiting for the game to react")
+            # Tab is also pressed while walking, so do not stop for it.
+            keep = self.walking and self.pending.action == "next_target"
+            return Decision(None, "Walking your patrol route" if keep else "Waiting for the game to react", walk=keep)
         if self.ignored >= MAX_IGNORED:
             return Decision(None, "WoW is not reacting to key presses", stop=True)
         if s.casting:
@@ -246,7 +280,8 @@ class ShadowEngine:
                 return rescue
         else:
             self.healing = False
-            prep = self._loot(s, can, now) or self._prepare(s, can)
+            self.passed_over = 0
+            prep = self._loot(s, can, now) or self._prepare(s, can, now)
             if prep:
                 return prep
         if not live:
@@ -263,6 +298,10 @@ class ShadowEngine:
     def _track_target(self, live: bool, now: float) -> None:
         if live:
             self.no_target_since = None
+            self.looks_left = LOOKS
+            if self.patrolling:
+                self.patrolling = False
+                self.follower.rejoin()
         else:
             if self.had_target:
                 self.target_lost_at = now
@@ -276,6 +315,10 @@ class ShadowEngine:
 
     def _survive(self, s: State, can, now: float) -> Decision | None:
         cfg = self.cfg
+        # Fear first: it stops the damage and leaves time to heal.
+        if (cfg.scream and (s.attackers or 0) >= 2 and (s.near is None or s.near >= 2)
+                and s.hp <= .65 and s.mana >= .25 and can("psychic_scream")):
+            return Decision("psychic_scream", f"{s.attackers} enemies attack you")
         if s.hp <= cfg.shield_below and self._shield_available(s, can, now):
             return Decision("shield", "Health is low")
         if s.hp <= cfg.heal_below:
@@ -305,7 +348,7 @@ class ShadowEngine:
         self.killed_at = NEVER  # something alive is selected, or a key is missing
         return None
 
-    def _prepare(self, s: State, can) -> Decision | None:
+    def _prepare(self, s: State, can, now: float) -> Decision | None:
         """Out of combat: rest first, then buffs."""
         cfg = self.cfg
         if s.mana < cfg.rest_mana_below or s.hp < cfg.rest_health_below:
@@ -324,23 +367,91 @@ class ShadowEngine:
             # Only on a definite "no": pressing Shadowform twice would cancel it.
             if getattr(s, buff) is False and can(buff):
                 return Decision(buff, f"{label} is missing")
+        return self._stat_food(s, can, now)
+
+    def _stat_food(self, s: State, can, now: float) -> Decision | None:
+        if not self.cfg.stat_food or s.well_fed is not False:
+            if s.well_fed:
+                self.fed_tries = 0
+            return None
+        if now - self.fed_at < EAT_S and s.eating:
+            return Decision(None, "Eating for Well Fed")
+        # If the food gives no buff, do not eat the whole stack.
+        if self.fed_tries < 2 and now - self.fed_at > 60 and can("food"):
+            self.fed_at = now
+            self.fed_tries += 1
+            return Decision("food", "Well Fed is missing")
         return None
 
     def _search(self, s: State, can, now: float) -> Decision:
-        if s.combat and now - self.target_lost_at < (3 if now - self.killed_at < 3 else 1.5):
+        if s.combat and s.target_seq != self.skip_seq and now - self.target_lost_at < (3 if now - self.killed_at < 3 else 1.5):
             return Decision(None, "Target down, checking whether combat is over")
         if now - self.no_target_since > NO_TARGET_STOP_S:
             return Decision(None, "No enemy found for five minutes", stop=True)
-        if self.search_misses >= 8 and not s.combat:
+        if self.patrolling and not s.combat:
+            return self._patrol(s, can, now)
+        look_around = self.cfg.search and self._can_turn
+        if self.search_misses >= (1 if look_around else 8):
             self.search_misses = 0
-            self.search_at = now + 10
-            self.skip_seq = None
+            if look_around and self.looks_left > 0:
+                self.looks_left -= 1
+                return self.mover.turn(LOOK_ANGLE, now, "Looking for enemies")
+            self.looks_left = LOOKS
+            if not s.combat:
+                self.skip_seq = None
+                if self.cfg.patrol and self._can_walk:
+                    self.patrolling = True
+                    self.walked, self.walked_from = 0.0, None
+                    return self._patrol(s, can, now)
+                self.search_at = now + 10
         if now < self.search_at:
             return Decision(None, "Waiting for enemies to respawn")
+        if now < self.mover.settled_at:
+            return Decision(None, "Looking for enemies")
         if not can("next_target"):
             return Decision(None, "No target")
         self.search_at = now + .3
-        return Decision("next_target", "Looking for an enemy")
+        return Decision("next_target", "Looking for enemies")
+
+    def _patrol(self, s: State, can, now: float) -> Decision:
+        """Walk the recorded route, looking for enemies on the way."""
+        if not patrol.usable(self.cfg.route):
+            return Decision(None, "Record a patrol route first", stop=True)
+        if self.follower is None or self.follower.points is not self.cfg.route["points"]:
+            self.follower = patrol.Follower(self.cfg.route)
+        if s.pose is None:
+            if self.no_pose_since is None:
+                self.no_pose_since = now
+            if now - self.no_pose_since > POSITION_WAIT_S:
+                return Decision(None, "WoW does not show your position here, so patrol cannot continue", stop=True)
+            return Decision(None, "Waiting for your position")
+        self.no_pose_since = None
+        here = (s.pose.x, s.pose.y)
+        if self.walked_from:
+            self.walked += hypot(here[0] - self.walked_from[0], here[1] - self.walked_from[1])
+        self.walked_from = here
+        if self.walked > PATROL_LOOK_YARDS and self.cfg.search:
+            self.patrolling = False  # back to looking all around
+            return Decision(None, "Looking for enemies")
+        try:
+            angle = patrol.angle_to(s.pose, *self.follower.aim(s.pose))
+        except ValueError as exc:
+            return Decision(None, str(exc), stop=True)
+        if self.walking and now >= self.search_at and now >= self.mover.settled_at and can("next_target"):
+            self.search_at = now + WALKING_TAB_S
+            return Decision("next_target", "Walking your patrol route", walk=True)
+        step = self.mover.steer(s, angle, now, "Walking your patrol route", can)
+        return step or Decision(None, "Something blocks your patrol route", stop=True)
+
+    def _approach(self, s: State, can, now: float) -> Decision:
+        step = self.mover.approach(s, now, can)
+        if step:
+            return step
+        self._skip(s)
+        self.unreachable += 1
+        if self.unreachable >= MAX_UNREACHABLE:
+            return Decision(None, f"{MAX_UNREACHABLE} enemies in a row could not be reached", stop=True)
+        return Decision(None, "Cannot reach this enemy, trying another")
 
     def _fight(self, s: State, keys, can, engaged: bool, now: float) -> Decision:
         cfg = self.cfg
@@ -352,9 +463,25 @@ class ShadowEngine:
             self._skip(s)
             return Decision(None, "Target is not losing health, moving on")
         if self.want_turn:
+            if now < self.mover.settled_at:
+                return Decision(None, "Turning to face the target")
             if can("turn"):
-                return Decision("turn", "Turning to face the target")
+                # The first turn follows the nameplate. If that did not help, the
+                # camera looks elsewhere, so go around step by step.
+                angle = self.mover.look() if self.can_move and self.turns == 0 else None
+                return self.mover.turn(angle if angle and abs(angle) > .2 else -LOOK_ANGLE, now,
+                                       "Turning to face the target")
             self.want_turn = False
+        if s.combat and not self.pulled and self.passed_over < 4 and (
+                (s.target_on_me is False and s.attackers) or s.in_range is False):
+            self.passed_over += 1
+            self._skip(s)
+            return Decision(None, "Looking for the enemy that attacks you")
+        far = s.in_range is False or now < self.far_until
+        if far and not engaged and self._can_walk:
+            return self._approach(s, can, now)
+        if s.moving and now - self.stopped_walking_at < .6:
+            return Decision(None, "Stopping to cast")
         if now < self.offense_after:
             return Decision(None, "No line of sight, waiting")
 
@@ -382,6 +509,11 @@ class ShadowEngine:
         if can("wand"):
             return Decision("wand", "Saving mana with the wand")
         return Decision(None, "Nothing is ready")
+
+
+def _plain(keys, *actions: str) -> bool:
+    """True if these have keys that can be held, so without Shift, Ctrl or Alt."""
+    return all(action in keys and "+" not in keys[action] for action in actions)
 
 
 _COOLDOWNS = frozenset(State.__dataclass_fields__["ready"].default)

@@ -5,12 +5,14 @@ mob, and paints the addon's frames to an image that the real decoder reads.
 It counts the mistakes that matter: keys pressed during the global cooldown or
 a cast, and Mind Flay channels cut short.
 """
+from math import atan2, cos, hypot, pi, sin, tan, tau
 from pathlib import Path
 
 from lupa import lua51
 import numpy as np
 
 from priestbot.loot import apply_rules
+from priestbot.motor import VERTICAL_VIEW, angle_of, find_marker
 
 ADDON = Path(__file__).resolve().parents[1] / "addons" / "PriestBridge" / "PriestBridge.lua"
 
@@ -33,8 +35,11 @@ local function widget(kind, parent)
     function w:CreateTexture()
         return widget('Texture', self)
     end
+    w.shown = true
+    function w:Show() self.shown = true end
+    function w:Hide() self.shown = false end
     for _, n in ipairs({'SetFrameStrata', 'ClearAllPoints', 'SetAllPoints', 'SetStatusBarTexture',
-                        'Show', 'Hide', 'SetIgnoreParentScale', 'SetScale'}) do
+                        'SetIgnoreParentScale', 'SetScale'}) do
         w[n] = function() end
     end
     table.insert(frames, w)
@@ -101,6 +106,7 @@ class Game:
         self.corpse = None
         self.auto_loot, self.item_info = "1", {}
         self.taken, self.bad_interacts = [], 0
+        self.attackers = None       # overrides what the nameplates show
         self.lua = lua51.LuaRuntime(unpack_returned_tuples=True)
         self.lua.execute(ENV)
         self._api()
@@ -178,6 +184,10 @@ class Game:
         def set_cvar(_, value):
             self.auto_loot = value
         g.SetCVar = wrap(set_cvar)
+        self.extra_api(g, table, wrap)
+
+    def extra_api(self, g, table, wrap):
+        """For games with a map, see World."""
 
     # ---------------------------------------------------------------- playing
     def later(self, delay, fn):
@@ -332,7 +342,7 @@ class Game:
             image[y0:at[1] + round((y + h) * scale), x0:at[0] + round((x + w) * scale)] = color
         fill(0, 0, root.w, root.h, 0)
         for w in frames:
-            if w.r is None or not w.w or w.x is None:
+            if w.r is None or not w.w or w.x is None or w.parent.plate:
                 continue
             width = w.w
             if w.kind == "StatusBar":
@@ -348,3 +358,105 @@ def _background():
     if not _NOISE:
         _NOISE.append(np.random.default_rng(1).integers(0, 255, (600, 1100, 3), dtype=np.uint8))
     return _NOISE[0]
+
+
+class World(Game):
+    """A game with a map: enemies stand somewhere and the character can walk."""
+
+    SPEED, REACH, SEES = 7.0, 30.0, 40.0
+    KEYS = {"TURNLEFT": "LEFT", "TURNRIGHT": "RIGHT", "MOVEFORWARD": "W", "JUMP": "SPACE"}
+
+    def __init__(self, mobs=(), walls=(), show_position=True, **options):
+        self.mobs = [list(mob) for mob in mobs]
+        self.walls = walls              # (x, y, radius)
+        self.show_position = show_position
+        self.x = self.y = self.facing = 0.0
+        self.held = set()
+        self.selected = None
+        self.path, self.jumped = [], 0
+        self.walking = False
+        super().__init__(**options)
+
+    def extra_api(self, g, table, wrap):
+        old = g.GetBindingKey
+        g.GetBindingKey = wrap(lambda command: self.KEYS.get(command) or old(command))
+        g.UnitPosition = wrap(lambda _: (self.x, self.y, 0, 530) if self.show_position else None)
+        g.GetPlayerFacing = wrap(lambda: self.facing % tau)
+        g.C_Spell.IsSpellInRange = wrap(lambda *_: self.distance() <= self.REACH if self.target else None)
+        self.plate = self.lua.eval("(function() local p = CreateFrame('Frame'); p.UnitFrame = CreateFrame('Frame', nil, p);"
+                                   " p.UnitFrame.plate = true; return p end)()")
+        g.C_NamePlate = table({"GetNamePlateForUnit": wrap(lambda _: self.plate if self.visible() is not None else None)})
+
+    def distance(self):
+        return hypot(self.selected[0] - self.x, self.selected[1] - self.y) if self.selected else 999
+
+    def _angle(self, spot):
+        return (atan2(spot[1] - self.y, spot[0] - self.x) - self.facing + pi) % tau - pi
+
+    def visible(self):
+        """Where the target's nameplate is on the screen (0 to 1), or None."""
+        if not self.selected or self.mob <= 0:
+            return None
+        angle = self._angle(self.selected)
+        if abs(angle) > 1.3:
+            return None
+        x = .5 - tan(angle) / (2 * VERTICAL_VIEW * 1920 / 1080)
+        return x if .01 < x < .99 else None
+
+    def press(self, key):
+        if key == "space":
+            self.jumped += 1
+        elif key == "tab":
+            near = [m for m in self.mobs if hypot(m[0] - self.x, m[1] - self.y) <= self.SEES
+                    and abs(self._angle(m)) < 1]
+            near.sort(key=lambda m: hypot(m[0] - self.x, m[1] - self.y))
+            if near and not (self.target and self.mob > 0 and near[0] is self.selected and len(near) == 1):
+                self.selected = next((m for m in near if m is not self.selected), near[0])
+                self.target, self.mob, self.dots = True, 1.0, {}
+                self.fire("PLAYER_TARGET_CHANGED")
+        elif key in SLOT_KEYS[:6] and (self.distance() > self.REACH or abs(self._angle(self.selected)) > pi / 2):
+            self.log.append((self.now, "refused"))
+            self.fire("UI_ERROR_MESSAGE", 1, "Out of range." if self.distance() > self.REACH
+                      else "Target needs to be in front of you.")
+        else:
+            super().press(key)
+
+    def _hit(self, damage):
+        kills = self.kills
+        super()._hit(damage)
+        if self.kills > kills:
+            self.mobs = [m for m in self.mobs if m is not self.selected]
+
+    def advance(self, dt):
+        step = self.SPEED * dt if "w" in self.held else 0
+        if step:
+            x, y = self.x + cos(self.facing) * step, self.y + sin(self.facing) * step
+            if all(hypot(x - w[0], y - w[1]) > w[2] for w in self.walls):
+                self.x, self.y = x, y
+            self.path.append((round(self.x, 1), round(self.y, 1)))
+        if bool(step) != self.walking:
+            self.walking = bool(step)
+            self.fire("PLAYER_STARTED_MOVING" if step else "PLAYER_STOPPED_MOVING")
+        super().advance(dt)
+        self.fire("NAME_PLATE_UNIT_ADDED")
+
+    # what the bot's Motor does on Windows
+    def look(self):
+        x = self.visible()
+        if x is None:
+            return None
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        tiles = [w for w in self.lua.globals().frames.values() if w.kind == "Texture" and w.parent.plate and w.shown]
+        for w in tiles:
+            left = round(x * 1920 + w.x)
+            image[400:409, max(0, left):left + 9] = [round(c * 255) for c in (w.r, w.g, w.b)]
+        at = find_marker(image)
+        return None if at is None else angle_of(at, 1920, 1080)
+
+    def turn(self, key, seconds):
+        for _ in range(max(1, round(seconds / .01))):
+            self.facing += {"left": 1, "right": -1}[key] * pi * .01
+            self.advance(.01)
+
+    def hold(self, key, down):
+        (self.held.add if down else self.held.discard)(key)

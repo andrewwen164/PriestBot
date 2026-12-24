@@ -1,10 +1,10 @@
--- PriestBridge v1.1.1: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.2.0: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
--- drawing is pick items from an open loot window, following the rules below.
+-- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
 --
 -- The strip holds three marker squares, three native status bars (health, mana,
--- target health) and three rows of tiles. Each tile carries three bits, one per
+-- target health) and five rows of tiles. Each tile carries three bits, one per
 -- colour channel, fully on or fully off. FIELDS below must match
 -- priestbot/protocol.py; tests/test_addon.py checks that they do.
 
@@ -14,17 +14,19 @@ local LOOT = {enabled = false, signature = 0, money = true, quest = true,
               quality = {}, ids = {}, names = {}, contains = {}, patterns = {}}
 -- LOOT_RULES_END
 
-local PROTOCOL = 6
+local PROTOCOL = 7
 local GCD_SECONDS = 1.5
-local TILES_PER_ROW, TILE_COUNT, TILE, STEP = 14, 42, 8, 10
+local TILES_PER_ROW, TILE_COUNT, TILE, STEP = 14, 70, 8, 10
 
 -- Index in this list = the action number sent to PriestBot (starting at 0).
 local ACTIONS = {
     'mind_blast', 'pain', 'mind_flay', 'devouring_plague', 'vampiric_embrace',
     'sw_death', 'shield', 'heal', 'shadowform', 'inner_fire', 'fortitude',
+    'psychic_scream',
     'wand', 'drink', 'food', 'next_target', 'turn', 'last_target', 'interact',
+    'turn_left', 'forward', 'jump',
 }
-local COOLDOWN_ACTIONS = 11 -- the first 11 are spells with a "ready" bit
+local COOLDOWN_ACTIONS = 12 -- the first 12 are spells with a "ready" bit
 local ACTION_INDEX = {}
 for i, name in ipairs(ACTIONS) do ACTION_INDEX[name] = i end
 
@@ -36,11 +38,13 @@ local SPELLS = {
     vampiric_embrace = {15286, 'Vampiric Embrace'}, sw_death = {32379, 'Shadow Word: Death'},
     shield = {17, 'Power Word: Shield'}, heal = {2061, 'Flash Heal'},
     shadowform = {15473, 'Shadowform'}, inner_fire = {588, 'Inner Fire'},
-    fortitude = {1243, 'Power Word: Fortitude'}, wand = {5019, 'Shoot'},
+    fortitude = {1243, 'Power Word: Fortitude'}, psychic_scream = {8122, 'Psychic Scream'},
+    wand = {5019, 'Shoot'},
 }
 -- Only used if the client will not say whether a spell is on cooldown.
 local BASE_COOLDOWN = {
     mind_blast = 8, devouring_plague = 24, vampiric_embrace = 30, sw_death = 18, shield = 4,
+    psychic_scream = 30,
 }
 local ERROR = {none = 0, range = 1, los = 2, facing = 3, failed = 4, resist = 5, mana = 6}
 
@@ -57,6 +61,9 @@ local FIELDS = {
     {'error_id', 3}, {'error_seq', 4},
     {'target_seq', 4},
     {'loot_open', 1}, {'loot_blocked', 1}, {'loot_seq', 4}, {'loot_rules', 12},
+    {'in_range', 2}, {'target_on_me', 2}, {'attackers', 3}, {'near', 3}, {'nameplates', 2},
+    {'well_fed', 2},
+    {'pos_ok', 1}, {'pos_x', 19}, {'pos_y', 19}, {'map_id', 12}, {'facing', 10},
     {'key_index', 5}, {'key_mods', 3}, {'key_code', 6},
     {'checksum', 8},
 }
@@ -217,6 +224,9 @@ local function scanKeys()
     keys.turn = keyFor('TURNRIGHT')
     keys.last_target = keyFor('TARGETLASTTARGET')
     keys.interact = keyFor('INTERACTTARGET')
+    keys.turn_left = keyFor('TURNLEFT')
+    keys.forward = keyFor('MOVEFORWARD')
+    keys.jump = keyFor('JUMP')
     foundKeys, foundSpells, keysDirty = keys, spells, false
 end
 
@@ -499,10 +509,93 @@ local function shadowformState()
 end
 
 ---------------------------------------------------------------------------
+-- Surroundings: range, attackers and where you stand
+---------------------------------------------------------------------------
+-- In range of the spells that open a fight.
+local function inRange()
+    local action = foundSpells.mind_blast and 'mind_blast' or 'pain'
+    local name = spellName(foundSpells[action] or SPELLS[action][1]) or SPELLS[action][2]
+    local ok, value = read(C_Spell and C_Spell.IsSpellInRange, name, 'target')
+    if not ok or value == nil then return UNKNOWN end
+    return (value == true or value == 1) and YES or NO
+end
+local function targetOnMe()
+    local ok, threat = read(UnitThreatSituation, 'player', 'target')
+    if ok and type(threat) == 'number' and threat >= 2 then return YES end
+    return tri(UnitIsUnit, 'targettarget', 'player')
+end
+-- How many enemies with a nameplate attack you, and how many of them stand
+-- within about 8 yards. 7 means the client would not say.
+local function countAttackers()
+    local attackers, near = 0, 0
+    for i = 1, 40 do
+        local unit = 'nameplate' .. i
+        if tri(UnitExists, unit) == YES and tri(UnitCanAttack, 'player', unit) == YES
+           and tri(UnitIsDeadOrGhost, unit) == NO then
+            local ok, threat = read(UnitThreatSituation, 'player', unit)
+            if not ok then return 7, 7 end
+            if type(threat) == 'number' and threat >= 2 then
+                attackers = attackers + 1
+                local got, close = read(CheckInteractDistance, unit, 2)
+                if not got then near = 7 elseif close and near < 6 then near = near + 1 end
+            end
+        end
+    end
+    return math.min(attackers, 6), near
+end
+local function position()
+    if type(UnitPosition) ~= 'function' then return nil end
+    local ok, x, y, _, map = pcall(UnitPosition, 'player')
+    local got, facing = read(GetPlayerFacing)
+    if not ok or not got or secret(x) or secret(y) or secret(map) or type(x) ~= 'number'
+       or type(y) ~= 'number' or type(map) ~= 'number' or type(facing) ~= 'number' then return nil end
+    local px, py = math.floor(x * 10 + 262144.5), math.floor(y * 10 + 262144.5)
+    if px < 0 or py < 0 or px >= 524288 or py >= 524288 then return nil end
+    return px, py, map % 4096, math.floor(facing / (2 * math.pi) * 1024 + .5) % 1024
+end
+
+---------------------------------------------------------------------------
+-- A marker on the target's nameplate, so PriestBot sees where to walk
+---------------------------------------------------------------------------
+do
+    local shownOn
+    local function markerOf(plate)
+        local owner = plate.UnitFrame or plate
+        if owner.PriestBridgeMarker then return owner.PriestBridgeMarker end
+        local marker = {}
+        for i, c in ipairs({{0, .92, .68}, {1, .22, .8}, {1, .79, .14}}) do
+            local t = owner:CreateTexture(nil, 'OVERLAY')
+            t:SetSize(8, 8)
+            t:SetPoint('BOTTOMLEFT', owner, 'TOP', -28 + i * 12, 7)
+            t:SetColorTexture(c[1], c[2], c[3], 1)
+            marker[i] = t
+        end
+        owner.PriestBridgeMarker = marker
+        return marker
+    end
+    local function setShown(plate, shown)
+        for _, t in ipairs(markerOf(plate)) do
+            if shown then t:Show() else t:Hide() end
+        end
+    end
+    local function refresh()
+        local ok, plate = read(C_NamePlate and C_NamePlate.GetNamePlateForUnit, 'target')
+        if not ok or tri(UnitCanAttack, 'player', 'target') ~= YES then plate = nil end
+        if plate == shownOn then return end
+        if shownOn then pcall(setShown, shownOn, false) end
+        shownOn = nil
+        if plate and pcall(setShown, plate, true) then shownOn = plate end
+    end
+    local bumpTarget = handlers.PLAYER_TARGET_CHANGED
+    function handlers.PLAYER_TARGET_CHANGED() bumpTarget(); refresh() end
+    handlers.NAME_PLATE_UNIT_ADDED, handlers.NAME_PLATE_UNIT_REMOVED = refresh, refresh
+end
+
+---------------------------------------------------------------------------
 -- Drawing
 ---------------------------------------------------------------------------
 local ROOT = CreateFrame('Frame', 'PriestBridgeFrame', UIParent)
-ROOT:SetSize(160, 68)
+ROOT:SetSize(160, 88)
 ROOT:SetFrameStrata('TOOLTIP')
 local CORNERS = {
     bottomright = {'BOTTOMRIGHT', -12, 12}, bottomleft = {'BOTTOMLEFT', 12, 12},
@@ -560,6 +653,7 @@ local function paintBar(b, unit, maximum, current, extra)
 end
 
 local heartbeat, keyPage, keyTicks = 0, 0, 0
+local attackers, near, countedAt = 7, 7, -100
 local function collect()
     local v = {version = PROTOCOL, heartbeat = heartbeat}
     local function flag(x) return x and 1 or 0 end
@@ -590,6 +684,18 @@ local function collect()
     v.error_id, v.error_seq, v.target_seq = errorId, errorSeq, targetSeq
     v.loot_open, v.loot_blocked = flag(lootOpen), flag(lootBlocked)
     v.loot_seq, v.loot_rules = lootSeq, LOOT.signature
+    v.in_range, v.target_on_me = UNKNOWN, UNKNOWN
+    if v.target_exists == YES then v.in_range, v.target_on_me = inRange(), targetOnMe() end
+    if GetTime() - countedAt >= .2 then
+        attackers, near = countAttackers()
+        countedAt = GetTime()
+    end
+    v.attackers, v.near = attackers, near
+    local gotPlates, plates = read((C_CVar and C_CVar.GetCVar) or GetCVar, 'nameplateShowEnemies')
+    v.nameplates = gotPlates and plates ~= nil and (plates == '1' and YES or NO) or UNKNOWN
+    v.well_fed = hasBuff('Well Fed')
+    local x, y, map, facing = position()
+    v.pos_ok, v.pos_x, v.pos_y, v.map_id, v.facing = flag(x), x or 0, y or 0, map or 0, facing or 0
     local key = foundKeys[ACTIONS[keyPage + 1]]
     v.key_index, v.key_mods, v.key_code = keyPage, key and key.mods or 0, key and key.code or 0
     return v
@@ -665,6 +771,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.1.1: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.2.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

@@ -16,7 +16,7 @@ def lua_table(name):
 def test_tables_match_the_addon():
     assert tuple(re.findall(r"'(\w+)'", lua_table("ACTIONS"))) == protocol.ACTIONS
     fields = re.findall(r"\{'(\w+)', (\w+)\}", lua_table("FIELDS"))
-    assert tuple((n, 11 if b == "COOLDOWN_ACTIONS" else int(b)) for n, b in fields) == protocol.FIELDS
+    assert tuple((n, 12 if b == "COOLDOWN_ACTIONS" else int(b)) for n, b in fields) == protocol.FIELDS
     keys = re.findall(r"""'((?:\\.|[^'\\])+)'|"(')\"""", lua_table("KEYS"))
     assert tuple((a or b).replace("\\\\", "\\").lower() for a, b in keys) == protocol.KEYS
     assert sum(b for _, b in protocol.FIELDS) <= protocol.TILE_COUNT * 3
@@ -39,7 +39,7 @@ def test_read_back(scale):
 
 def test_keys_are_found_on_the_action_bar():
     game, found = Game(), {}
-    for _ in range(150):
+    for _ in range(200):
         game.advance(.04)
         state, _ = decode(game.screenshot())
         found[state.key_action] = state.key

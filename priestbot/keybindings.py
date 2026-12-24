@@ -25,6 +25,10 @@ ACTION_LABELS = {
     "turn": "Turn right",
     "last_target": "Target last target",
     "interact": "Interact with target",
+    "psychic_scream": "Psychic Scream",
+    "turn_left": "Turn left",
+    "forward": "Walk forward",
+    "jump": "Jump",
 }
 
 RESERVED = {"f6", "f7", "f8", "f9"}

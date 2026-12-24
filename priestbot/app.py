@@ -12,8 +12,8 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-from . import __version__, notify, widgets as ui
-from .bot import TURN_S, Bot, Watcher
+from . import __version__, notify, patrol, widgets as ui
+from .bot import Bot, Watcher
 from .config import Config
 from .keybindings import ACTION_LABELS, binding_from_event, normalize_binding
 from .loot import QUALITIES, USEFUL_ITEMS, parse_items, signature
@@ -23,7 +23,8 @@ from .setup_check import DONE, TODO, WARNING, Setup, addon_is_current, next_step
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOG_PATH = ROOT_DIR / "priestbot.log"
 WINDOWS = sys.platform == "win32"
-SCREENS = ("Play", "Spells", "Looting", "Settings", "Help")
+TURN_S = .3  # when turning without the walking support, in background mode
+SCREENS = ("Play", "Spells", "Moving", "Looting", "Settings", "Help")
 
 SPELL_GROUPS = (
     ("Attacks", (
@@ -39,13 +40,17 @@ SPELL_GROUPS = (
         ("heal", "Leaves Shadowform to heal in an emergency"),
         ("shadowform", "Turned on again when it is missing"),
         ("inner_fire", "Renewed between fights"),
-        ("fortitude", "Renewed between fights"))),
+        ("fortitude", "Renewed between fights"),
+        ("psychic_scream", "Fears when several enemies attack and your health is low"))),
     ("Resting", (
         ("drink", "Your water, between fights"),
         ("food", "Your food, between fights"))),
     ("Targeting and movement", (
         ("next_target", "Finds the next enemy"),
-        ("turn", "Turns to face the enemy"),
+        ("turn", "Used to look around and face the enemy"),
+        ("turn_left", "Used to look around and face the enemy"),
+        ("forward", "Walks to enemies and along your route"),
+        ("jump", "Gets over small obstacles"),
         ("last_target", "Selects the corpse to loot"),
         ("interact", "Opens the corpse"))),
 )
@@ -86,6 +91,7 @@ class App:
         self.last_line, self.repeats = "", 0
         self.capturing: str | None = None
         self.live = False  # the current run presses keys
+        self.recorder: patrol.Recorder | None = None
         self.outcome = ""  # why the last run ended
         self._build()
         self._show_update_result()
@@ -128,6 +134,9 @@ class App:
 
     def show_spells(self) -> None:
         self.show("Spells")
+
+    def show_moving(self) -> None:
+        self.show("Moving")
 
     def _build_play(self, page) -> None:
         self.banner = tk.Frame(page, bg=ui.CARD, padx=ui.px(14), pady=ui.px(11))
@@ -206,6 +215,34 @@ class App:
                     left, ACTION_LABELS[action], detail, action not in self.cfg.disabled,
                     lambda on, a=action: self._use_spell(a, on))
 
+    def _build_moving(self, page) -> None:
+        ui.label(page, "Moving", 15, bold=True).pack(fill="x")
+        ui.label(page, "PriestBot walks in a straight line and does not see walls, cliffs or water. Use it on open "
+                       "ground and stay nearby. It moves only while WoW is the active window.",
+                 10, ui.MUTED, wrap=560).pack(fill="x", pady=(0, ui.px(10)))
+        box = ui.card(page)
+        self._switch_row(box, "Look around for enemies", "Turns in a circle when there is no enemy in front of you.",
+                         self.cfg.search, lambda on: self._change_moving(search=on))
+        self._switch_row(box, "Walk to enemies", "Walks until your first spell reaches the enemy. Gives up after "
+                         "10 seconds.", self.cfg.walk, lambda on: self._change_moving(walk=on))
+        self._switch_row(box, "Patrol my route", "Walks your route back and forth between fights.",
+                         self.cfg.patrol, lambda on: self._change_moving(patrol=on))
+        box = ui.card(page)
+        ui.label(box, "Your patrol route", 11, bold=True).pack(fill="x")
+        ui.label(box, "Stay on this screen, go to WoW and press F10. Walk the way you want PriestBot to walk, then "
+                      "press F10 again. The buttons here do the same.", 9, ui.MUTED, wrap=540).pack(fill="x")
+        self.route_map = tk.Canvas(box, height=ui.px(190), bg=ui.BG, bd=0, highlightthickness=0)
+        self.route_map.pack(fill="x", pady=ui.px(8))
+        self.route_map.bind("<Configure>", lambda _: self._draw_route())
+        self.route_message = ui.label(box, "", 10, ui.MUTED, wrap=540)
+        self.route_message.pack(fill="x", pady=(0, ui.px(6)))
+        row = tk.Frame(box, bg=ui.CARD)
+        row.pack(fill="x")
+        self.record_button = ui.Button(row, "Start recording", self.toggle_recording, ui.PURPLE, width=170)
+        self.record_button.pack(side="left")
+        ui.Button(row, "Delete route", self.delete_route).pack(side="left", padx=ui.px(8))
+        self._describe_route()
+
     def _build_looting(self, page) -> None:
         ui.label(page, "Looting", 15, bold=True).pack(fill="x")
         ui.label(page, "After a kill, PriestBot opens the corpse if it is close enough and takes only what you choose "
@@ -282,9 +319,14 @@ class App:
                          "Then the spell lasts 24 seconds instead of 18.",
                          self.cfg.pain_duration_s >= 24, lambda on: self._save(pain_duration_s=24.0 if on else 18.0))
         self._switch_row(box, "Keep playing while I use another window",
-                         "Experimental. WoW must stay visible. Applies from the next start.",
+                         "Experimental. WoW must stay visible, and PriestBot does not walk. Applies from the next start.",
                          self.cfg.input_mode == "background",
                          lambda on: self._save(input_mode="background" if on else "foreground"))
+        self._switch_row(box, "Fear when several enemies attack",
+                         "Casts Psychic Scream when two or more are on you and your health is below 65%.",
+                         self.cfg.scream, lambda on: self._save(scream=on))
+        self._switch_row(box, "Keep the Well Fed buff", "Eats your food between fights when the buff is missing. "
+                         "Needs a food that gives it.", self.cfg.stat_food, lambda on: self._save(stat_food=on))
         box = ui.card(page)
         ui.label(box, "Discord alert", 11, bold=True).pack(fill="x")
         self._switch_row(box, "Tell me on Discord when I die", "Sent only while PriestBot is playing for you.",
@@ -372,7 +414,7 @@ class App:
         self.hint.configure(text=hint, fg=ui.MUTED if color == ui.CARD else ui.TEXT)
 
     def _steps(self):
-        return steps(self.setup, self.cfg.disabled, self.cfg.loot)
+        return steps(self.setup, self.cfg)
 
     def _refresh(self) -> None:
         """Redraw everything that depends on the setup, while the bot is idle."""
@@ -529,6 +571,83 @@ class App:
         self._save()
         self._refresh()
 
+    # ------------------------------------------------------------------ moving
+    def _change_moving(self, **changes) -> None:
+        self._save(**changes)
+        self._refresh()
+
+    def toggle_recording(self) -> None:
+        if self.recorder:
+            recorder, self.recorder = self.recorder, None
+            try:
+                self._save(route=recorder.finish())
+                self._describe_route()
+            except ValueError as exc:
+                self._describe_route(str(exc))
+        elif self.running:
+            self._describe_route("Stop PriestBot first.")
+        elif self.setup.problem:
+            self._describe_route("PriestBot cannot see the addon yet. Follow the checklist on the Play screen.")
+        else:
+            self.recorder = patrol.Recorder()
+            self._describe_route()
+        self._refresh()
+
+    def _record(self, state: State | None) -> None:
+        """Add the current position while recording. Called for every reading."""
+        if self.recorder and state and state.pose:
+            try:
+                self.recorder.add(state.pose)
+                self._describe_route()
+            except ValueError as exc:
+                self.recorder = None
+                self._describe_route(f"Recording stopped. {exc}")
+
+    def delete_route(self) -> None:
+        if self.running:
+            self._describe_route("Stop PriestBot first.")
+            return
+        if not self.cfg.route or messagebox.askyesno("Delete route", "Delete your patrol route?", parent=self.root):
+            self.recorder = None
+            self._save(route={})
+            self._describe_route()
+            self._refresh()
+
+    def _describe_route(self, problem: str = "") -> None:
+        route = self.recorder.route if self.recorder else self.cfg.route
+        yards = f"{patrol.length(route):.0f} yards"
+        if problem:
+            text = problem
+        elif self.recorder:
+            text = f"Recording: {yards}. Press F10 when you are at the end."
+        elif route:
+            text = f"Saved: {yards}."
+        else:
+            text = "No route yet."
+        self.route_message.configure(text=text, fg=ui.AMBER if problem or self.recorder else ui.MUTED)
+        self.record_button.set("Finish recording" if self.recorder else "Record a new route" if route
+                               else "Start recording", ui.RED if self.recorder else ui.PURPLE)
+        self._draw_route()
+
+    def _draw_route(self) -> None:
+        canvas = self.route_map
+        canvas.delete("all")
+        points = (self.recorder.route if self.recorder else self.cfg.route).get("points") or []
+        if len(points) < 2:
+            return
+        # In WoW x grows to the north and y to the west, so this map has north at the top.
+        across, up = [-p[1] for p in points], [-p[0] for p in points]
+        width, height, edge = canvas.winfo_width(), canvas.winfo_height(), ui.px(16)
+        scale = min((width - 2 * edge) / max(1, max(across) - min(across)),
+                    (height - 2 * edge) / max(1, max(up) - min(up)))
+        left = (width - scale * (max(across) - min(across))) / 2
+        top = (height - scale * (max(up) - min(up))) / 2
+        line = [(left + (x - min(across)) * scale, top + (y - min(up)) * scale) for x, y in zip(across, up)]
+        canvas.create_line(line, fill=ui.PURPLE, width=ui.px(3), joinstyle="round")
+        for (x, y), color in ((line[0], ui.BRIGHT_GREEN), (line[-1], ui.AMBER)):
+            r = ui.px(5)
+            canvas.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="")
+
     def _loot_changed(self) -> None:
         self.items.edit_modified(False)
         self.loot_button.set("Save loot rules", ui.GREEN)
@@ -592,6 +711,9 @@ class App:
         if self.running:
             self.stop.set()
             return
+        if self.recorder:
+            self._describe_route("Finish or stop recording first, with F10.")
+            return
         self.show("Play")
         s, todo = self.setup, next_step(self._steps())
         # Our own window may be covering the addon's strip, so an unreadable strip
@@ -633,7 +755,11 @@ class App:
             from .protocol import ScreenReader
             focused, send = self._keyboard(stop)
             with mss() as sct:
-                Bot(self.cfg, ScreenReader(sct).read, send, focused, emit, live, stop, found=found).run()
+                motor = None
+                if self.cfg.input_mode == "foreground":
+                    from .motor import Motor
+                    motor = Motor(self.cfg.allowed_processes, stop.is_set, sct)
+                Bot(self.cfg, ScreenReader(sct).read, send, focused, emit, live, stop, found=found, motor=motor).run()
         except Exception as exc:  # report it in the window instead of dying silently
             emit("log", f"Error: {exc!r}")
             emit("status", f"Stopped: {exc}")
@@ -672,6 +798,8 @@ class App:
                     self.stop.set()  # directly, without waiting for the window
                 elif key == keyboard.Key.f8:
                     self.events.put(("toggle", None))
+                elif key == keyboard.Key.f10:
+                    self.events.put(("record", None))
             listener = keyboard.Listener(on_press=on_press)
             listener.start()
             self.listener = listener
@@ -718,6 +846,9 @@ class App:
                     setup = value
                 elif kind == "toggle":
                     self.toggle(from_game=True)
+                elif kind == "record":
+                    if self.recorder or self.screen == "Moving":
+                        self.toggle_recording()
                 elif kind == "died":
                     self._died()
                 elif kind == "discord":
@@ -730,6 +861,7 @@ class App:
             self._show_state(latest)
         if setup is not None and not self.running:
             self.setup, state = setup
+            self._record(state)
             if self.setup.keys is not None:
                 self.keys = self.setup.keys
             self._show_state(state)

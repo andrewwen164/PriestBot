@@ -7,16 +7,19 @@ never acts on a bad reading.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import tau
 
 import numpy as np
 
-PROTOCOL = 6
+PROTOCOL = 7
 ACTIONS = (
     "mind_blast", "pain", "mind_flay", "devouring_plague", "vampiric_embrace",
     "sw_death", "shield", "heal", "shadowform", "inner_fire", "fortitude",
+    "psychic_scream",
     "wand", "drink", "food", "next_target", "turn", "last_target", "interact",
+    "turn_left", "forward", "jump",
 )
-COOLDOWN_ACTIONS = ACTIONS[:11]
+COOLDOWN_ACTIONS = ACTIONS[:12]
 ERRORS = (None, "range", "los", "facing", "failed", "resist", "mana")
 FIELDS = (
     ("version", 3), ("heartbeat", 4),
@@ -30,6 +33,9 @@ FIELDS = (
     ("error_id", 3), ("error_seq", 4),
     ("target_seq", 4),
     ("loot_open", 1), ("loot_blocked", 1), ("loot_seq", 4), ("loot_rules", 12),
+    ("in_range", 2), ("target_on_me", 2), ("attackers", 3), ("near", 3), ("nameplates", 2),
+    ("well_fed", 2),
+    ("pos_ok", 1), ("pos_x", 19), ("pos_y", 19), ("map_id", 12), ("facing", 10),
     ("key_index", 5), ("key_mods", 3), ("key_code", 6),
     ("checksum", 8),
 )
@@ -42,14 +48,24 @@ KEYS = (
 BOOLS = ("gcd", "casting", "channeling", "wanding", "combat", "typing", "moving",
          "player_dead", "drinking", "eating", "loot_open", "loot_blocked")
 TRISTATES = ("target_exists", "target_dead", "target_attackable",
-             "shadowform", "shield", "inner_fire", "fortitude")
-TILES_PER_ROW, TILE_COUNT, TILE, STEP, TILES_Y = 14, 42, 8, 10, 39
+             "shadowform", "shield", "inner_fire", "fortitude",
+             "in_range", "target_on_me", "nameplates", "well_fed")
+TILES_PER_ROW, TILE_COUNT, TILE, STEP, TILES_Y = 14, 70, 8, 10, 39
 BAR_ROWS = {"hp": 14, "mana": 22, "target_hp": 30}
-STRIP_WIDTH, STRIP_HEIGHT = 160, 68
+STRIP_WIDTH, STRIP_HEIGHT = 160, 88
 
 
 class BridgeNotFound(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class Pose:
+    """Where the character stands. Distances are in yards."""
+    x: float
+    y: float
+    map_id: int
+    facing: float  # radians, 0 looks along x, growing towards y (a left turn)
 
 
 @dataclass(frozen=True)
@@ -86,6 +102,13 @@ class State:
     loot_blocked: bool = False  # an item would not go into the bags
     loot_seq: int = 0           # changes each time a loot window closes
     loot_rules: int = 0         # fingerprint of the loot rules the addon runs
+    in_range: bool | None = None      # the opening spell reaches the target
+    target_on_me: bool | None = None  # the target attacks you
+    attackers: int | None = None      # enemies attacking you, up to 6
+    near: int | None = None           # of those, how many stand within 8 yards
+    nameplates: bool | None = None    # enemy nameplates are switched on
+    well_fed: bool | None = None
+    pose: Pose | None = None
     key_action: str = ACTIONS[0]
     key: str | None = None  # key bound to key_action, or None if none was found
 
@@ -183,6 +206,10 @@ def decode(rgb: np.ndarray, marker: Marker | None = None) -> tuple[State, Marker
         error=ERRORS[raw["error_id"]] if raw["error_id"] < len(ERRORS) else None,
         error_seq=raw["error_seq"], target_seq=raw["target_seq"],
         loot_seq=raw["loot_seq"], loot_rules=raw["loot_rules"],
+        attackers=raw["attackers"] if raw["attackers"] < 7 else None,
+        near=raw["near"] if raw["near"] < 7 else None,
+        pose=Pose((raw["pos_x"] - 262144) / 10, (raw["pos_y"] - 262144) / 10, raw["map_id"],
+                  raw["facing"] / 1024 * tau) if raw["pos_ok"] else None,
         key_action=ACTIONS[raw["key_index"]], key=key,
     ), m
 

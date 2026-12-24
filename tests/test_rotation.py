@@ -7,7 +7,7 @@ from priestbot.protocol import decode
 from wow_sim import Game
 
 
-def play(game, seconds, live=True, lag=.05, cfg=None):
+def play(game, seconds, live=True, lag=.05, cfg=None, motor=None):
     """Run the bot at a realistic pace. `lag` is the time between two looks."""
     out, marker = [], [None]
 
@@ -15,7 +15,7 @@ def play(game, seconds, live=True, lag=.05, cfg=None):
         state, marker[0] = decode(game.screenshot(), marker[0])
         return state
     bot = Bot(cfg or Config(), read, lambda action, key: game.press(key), lambda: True,
-              lambda kind, value: out.append((kind, value)), live, clock=lambda: game.now)
+              lambda kind, value: out.append((kind, value)), live, clock=lambda: game.now, motor=motor)
     bot.out = out
     end = game.now + seconds
     while game.now < end:

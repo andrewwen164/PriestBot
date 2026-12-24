@@ -1,7 +1,7 @@
-# PriestBot 1.1
+# PriestBot 1.2
 
-Plays a level 40 Shadow Priest in WoW Forever: finds a target, runs the rotation, loots, rests, repeats.
-It stands still. It does not walk or chase.
+Plays a level 40 Shadow Priest in WoW Forever: finds a target, walks into range, runs the rotation,
+loots, rests and repeats. It can patrol a route you recorded.
 
 > Automating play breaks Blizzard's rules on official servers and can get the account banned.
 > Nothing here hides the bot.
@@ -19,6 +19,20 @@ It stands still. It does not walk or chase.
 Keys are read from your action bars. If one is wrong, click it on the **Spells** screen and press the
 right key. Spells without a key are skipped. For the wand, a macro with `/cast !Shoot` is safest.
 Food and water are found on an English client; elsewhere, set their keys yourself.
+
+## Moving
+
+The **Moving** screen has three switches. They need WoW as the active window.
+
+- **Look around for enemies:** if Tab finds nothing, it turns 60 degrees and tries again, up to a full circle.
+- **Walk to enemies:** the addon puts three small coloured squares on your target's nameplate. PriestBot
+  finds them on the screen and walks there until your first spell is in range. It gives up after 10 seconds
+  or three jumps. Enemy nameplates must be on (V in WoW). It never chases an enemy it is already fighting.
+- **Patrol my route:** on this screen, press **F10** in the game, walk the route, press **F10** again. PriestBot
+  walks it back and forth, pressing Tab on the way, and looks all around every 60 yards. After a fight it goes
+  back to the nearest point. It stops if something blocks the way or you are more than 45 yards away.
+
+It walks in straight lines and cannot see walls, cliffs or water.
 
 ## Looting
 
@@ -46,6 +60,7 @@ be read, PriestBot says so and looting pauses until your bags change.
 | Filler | Mind Flay, always the full channel |
 | Target below 20%, or mana below 30% | Wand (Pain stays up when only mana is low) |
 | Target below 10% and you above 60% | Shadow Word: Death |
+| Two or more enemies attack and you below 65% | Psychic Scream |
 | You below 50% | Power Word: Shield |
 | You below 30%, no shield available | Leave Shadowform, Flash Heal |
 
@@ -78,6 +93,8 @@ python tools/build_release.py
 | `addons/PriestBridge/PriestBridge.lua` | Reads the game and draws the strip |
 | `priestbot/protocol.py` | Reads the strip from the screen |
 | `priestbot/engine.py` | Chooses the next spell |
+| `priestbot/movement.py`, `priestbot/patrol.py` | Decide where to turn and walk |
+| `priestbot/motor.py` | Holds the movement keys and finds the nameplate |
 | `priestbot/bot.py` | Connects screen, engine and keyboard |
 | `priestbot/loot.py` | Writes your loot rules into the addon |
 | `priestbot/setup_check.py` | The checklist |

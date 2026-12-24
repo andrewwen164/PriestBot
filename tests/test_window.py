@@ -3,11 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from priestbot.protocol import State
+from priestbot.protocol import Pose, State
 from priestbot.setup_check import Setup
 
 KEYS = {"pain": "3", "mind_blast": "q", "mind_flay": "4", "shadowform": "5", "next_target": "tab",
-        "last_target": "g", "interact": "f"}
+        "last_target": "g", "interact": "f",
+        "turn": "right", "turn_left": "left", "forward": "w"}
 
 
 @pytest.fixture
@@ -90,3 +91,25 @@ def test_useful_items_are_added_once(app):
     assert lines[0] == "wool cloth" and "Wool Cloth" not in lines and "Silk Cloth" in lines
     app.add_useful_items()
     assert app.items.get("1.0", "end").strip().splitlines() == lines
+
+
+def test_recording_a_route(app):
+    app.toggle_recording()
+    assert "checklist" in app.route_message["text"] and not app.recorder
+    app.show("Moving")
+
+    def walk(x):
+        app.events.put(("setup", (Setup(True, True, None, KEYS), State(1, 1, 0, pose=Pose(x, 0, 7, 0)))))
+        app._poll()
+    walk(0)
+    app.events.put(("record", None))
+    for x in range(0, 41, 4):
+        walk(x)
+    assert "Recording: 40 yards" in app.route_message["text"]
+    app.events.put(("record", None))
+    app._poll()
+    assert app.cfg.route["map"] == 7 and "Saved: 40 yards" in app.route_message["text"]
+    app.show("Play")
+    app.events.put(("record", None))  # F10 may be one of the player's own keys
+    app._poll()
+    assert app.recorder is None

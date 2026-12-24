@@ -7,6 +7,7 @@ from typing import Callable
 
 from .config import Config
 from .engine import ShadowEngine
+from .input_control import FocusLost
 from .keybindings import ACTION_LABELS, normalize_binding
 from .protocol import ACTIONS, BridgeNotFound, State
 from .setup_check import Setup
@@ -14,7 +15,6 @@ from .setup_check import Setup
 POLL_S = .04
 FROZEN_S = 2.0      # the addon changes its heartbeat about 30 times a second
 LOST_STOP_S = 30.0
-TURN_S = .2
 
 
 class KeyMap:
@@ -53,11 +53,14 @@ class Bot:
                  focused: Callable[[], bool], emit: Callable[[str, object], None],
                  live: bool, stop: threading.Event | None = None,
                  clock: Callable[[], float] = time.monotonic,
-                 found: dict[str, str | None] | None = None):
+                 found: dict[str, str | None] | None = None, motor=None):
         self.read, self.send, self.focused, self.emit = read, send, focused, emit
         self.live, self.clock = live, clock
         self.stop = stop or threading.Event()
-        self.engine = ShadowEngine(cfg)
+        self.motor = motor  # turns and walks; without one the character stays put
+        self.engine = ShadowEngine(cfg, motor and motor.look)
+        self.moving_for: str | None = None
+        self.walk_key: str | None = None  # held down right now
         self.keys = KeyMap(cfg.keys, found)
         self.announced = False
         self.bags_full = False
@@ -68,18 +71,38 @@ class Bot:
         self.beat_at = 0.0
 
     def run(self) -> None:
-        while not self.stop.is_set():
-            if not self.step():
-                break
-            self.stop.wait(POLL_S)
+        try:
+            while not self.stop.is_set():
+                if not self.step():
+                    break
+                self.stop.wait(POLL_S)
+        finally:
+            self._walk(None)
+
+    def _walk(self, key: str | None) -> None:
+        """Hold this forward key, or none."""
+        if key != self.walk_key:
+            if self.walk_key:
+                self.motor.hold(self.walk_key, False)
+            self.walk_key = None
+            if key:
+                self.motor.hold(key, True)
+                self.walk_key = key
 
     def _pause(self, reason: str) -> bool:
+        self._walk(None)
         self.engine.pause()
         self.emit("status", "Paused: " + reason)
         return True
 
     def step(self) -> bool:
         """One look at the game and at most one key. False means stop."""
+        try:
+            return self._step()
+        except FocusLost:
+            return self._pause("click on the WoW window to continue")
+
+    def _step(self) -> bool:
         if not self.focused():
             self.lost_since = None
             return self._pause("click on the WoW window to continue")
@@ -110,25 +133,43 @@ class Bot:
         if state.loot_blocked and not self.bags_full:
             self.emit("log", "Some loot was left behind. Your bags are probably full. Looting waits until they change.")
         self.bags_full = state.loot_blocked
+        if not decision.walk:
+            self._walk(None)
         if decision.stop:
             if state.player_dead and self.live:
                 self.emit("died", None)
             self.emit("log", "Stopped: " + decision.reason)
             self.emit("status", "Stopped: " + decision.reason)
             return False
-        if decision.action is None:
+        if decision.walk and self.live and not self.stop.is_set():
+            self._walk(keys["forward"])
+        quiet = decision.walk or decision.seconds or decision.action == "next_target"
+        if quiet:
+            # Many small steps: write down what it is doing once, not every key.
+            if decision.reason != self.moving_for:
+                self.moving_for = decision.reason
+                self.emit("log", decision.reason if self.live else "Would move: " + decision.reason)
+        elif decision.action:
+            self.moving_for = None
+        if decision.action is None or quiet:
             self.emit("status", decision.reason)
+        if decision.action is None:
             return True
         label = ACTION_LABELS[decision.action]
-        self.emit("status", f"{label}: {decision.reason}")
+        if not quiet:
+            self.emit("status", f"{label}: {decision.reason}")
         if self.live:
             # The panic key may have been hit while we were deciding.
             if self.stop.is_set() or not self.focused():
                 return True
             self.engine.pressed(decision.action, state, now)
-            self.send(decision.action, keys[decision.action])
-            self.emit("log", f"{label} [{keys[decision.action]}]: {decision.reason}")
-        elif decision.action != self.suggested:
+            if decision.seconds and self.motor:
+                self.motor.turn(keys[decision.action], decision.seconds)
+            else:
+                self.send(decision.action, keys[decision.action])
+            if not quiet:
+                self.emit("log", f"{label} [{keys[decision.action]}]: {decision.reason}")
+        elif decision.action != self.suggested and not quiet:
             self.suggested = decision.action
             self.emit("log", f"Would press {label} [{keys[decision.action]}]: {decision.reason}")
         return True
@@ -183,5 +224,5 @@ class Watcher:
         self.state = state
         self.keys.learn(state)
         self.setup = Setup(True, addon, None, self.keys.all() if self.keys.complete else None,
-                           state.loot_rules == self.loot_rules())
+                           state.loot_rules == self.loot_rules(), state.nameplates)
         return .08

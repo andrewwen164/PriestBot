@@ -118,3 +118,38 @@ def test_shadowform_is_not_toggled_off_by_a_late_update():
     e.pressed("shadowform", calm, 100.0)
     late = replace(calm, success="shadowform", success_seq=1)
     assert decide(late, engine=e, now=101.6).action != "shadowform"
+
+
+@pytest.mark.parametrize("change, action", [
+    ({"attackers": 2}, "psychic_scream"),
+    ({"attackers": 2, "near": 1}, "mind_blast"),
+    ({"attackers": 1}, "mind_blast"),
+    ({"attackers": 3, "hp": .8}, "mind_blast"),
+])
+def test_fear_only_when_several_enemies_attack(change, action):
+    state = replace(FIGHT, **{"hp": .6, **change})
+    assert decide(state).action == action
+    assert decide(state, cfg=Config(scream=False)).action == "mind_blast"
+
+
+def test_an_attacker_comes_before_a_new_enemy():
+    e = ShadowEngine(Config())
+    new = replace(FIGHT, target_on_me=False, attackers=1)
+    assert "attacks you" in decide(new, engine=e).reason
+    assert decide(new, engine=e, now=102).action == "next_target"
+    assert decide(replace(new, target_seq=1, target_on_me=True), engine=e, now=102.2).action == "mind_blast"
+
+
+def test_stat_food_is_not_wasted_if_it_gives_no_buff():
+    e = ShadowEngine(Config(stat_food=True))
+    calm = State(1, 1, 0, shadowform=True, inner_fire=True, fortitude=True, well_fed=False)
+    eaten = 0
+    for second in range(600):
+        eating = second - e.fed_at < 10
+        d = decide(replace(calm, eating=eating), keys={"food": "2"}, engine=e, now=float(second))
+        if d.action == "food":
+            e.pressed("food", calm, float(second))
+            eaten += 1
+        if d.stop:
+            break
+    assert eaten == 2

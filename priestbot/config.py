@@ -12,13 +12,18 @@ OLD_NAME = "config.before-1.0.json"
 
 
 def old_extras(old: dict) -> dict:
-    """Looting and Discord settings from a 0.3x config, under their new names."""
+    """Looting, Discord and movement settings from a 0.3x config, under their new names."""
     renamed = {"loot": "enable_autoloot", "loot_money": "loot_take_money", "loot_quest": "loot_take_quest",
                "loot_items": "loot_whitelist", "discord_alerts": "discord_death_alerts",
-               "discord_webhook": "discord_webhook_url"}
+               "discord_webhook": "discord_webhook_url",
+               "search": "enable_sector_search", "walk": "enable_movement", "patrol": "enable_patrol",
+               "scream": "use_psychic_scream", "stat_food": "use_well_fed"}
     found = {new: old[name] for new, name in renamed.items() if name in old}
     if isinstance(old.get("loot_quality"), dict):
         found["loot_quality"] = [q for q in range(6) if old["loot_quality"].get(str(q)) is True]
+    points = (old.get("patrol_route") or {}).get("points")
+    if points:
+        found["route"] = {"map": points[0]["map_id"] % 4096, "points": [[p["x"], p["y"]] for p in points]}
     return found
 
 
@@ -42,6 +47,12 @@ class Config:
     rest_health_below: float = 0.50
     rest_until: float = 0.85
     pain_duration_s: float = 24.0  # 18 without Improved Shadow Word: Pain
+    search: bool = True    # turn around to find enemies
+    walk: bool = True      # walk to an enemy that is out of range
+    patrol: bool = False   # walk the recorded route between fights
+    route: dict = field(default_factory=dict)  # {"map": id, "points": [[x, y], ...]}
+    scream: bool = True    # Psychic Scream when several enemies attack
+    stat_food: bool = False  # keep the Well Fed buff up
     loot: bool = True
     loot_quality: list[int] = field(default_factory=lambda: [2, 3, 4, 5])  # green and better
     loot_money: bool = True
@@ -72,8 +83,8 @@ class Config:
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("version") != CONFIG_VERSION:
             shutil.copy2(path, path.with_name(OLD_NAME))
-        elif "loot" not in data and path.with_name(OLD_NAME).exists():
-            # 1.0.0 left the looting and Discord settings behind. Pick them up now.
+        elif "walk" not in data and path.with_name(OLD_NAME).exists():
+            # 1.0 and 1.1 left some of these settings behind. Pick them up now.
             old = json.loads(path.with_name(OLD_NAME).read_text(encoding="utf-8"))
             data = {**old_extras(old), **data}
         return cls.from_dict(data)
