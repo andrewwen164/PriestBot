@@ -89,6 +89,7 @@ class Game:
         self.mob = 0.0
         self.target = self.combat = self.form = False
         self.buffs = set()
+        self.refused = 0  # shields tried during Weakened Soul
         self.gcd_until = 0.0
         self.cooldowns = {}
         self.cast = None      # (spell, end) as the client shows it
@@ -99,7 +100,8 @@ class Game:
         self.log = []         # (time, spell)
         self.early, self.clipped, self.kills = [], 0, 0
         self.dots = {}
-        self.shield_until = 0.0
+        self.shield_until = self.weakened_until = 0.0
+        self.unshielded = 0.0  # seconds in a fight in which a new shield was possible
         self.loot = loot            # items on every corpse: (name, quality) with "coin" for money
         self.bags_full, self.drop_target = bags_full, drop_target
         self.window = None          # the open loot window
@@ -242,6 +244,10 @@ class Game:
             self.early.append((round(self.now, 2), spell))
             self.event("UNIT_SPELLCAST_FAILED", spell)
             return
+        if spell == "Power Word: Shield" and self.now < self.weakened_until:
+            self.refused += 1
+            self.fire("UI_ERROR_MESSAGE", 1, "A more powerful spell is already active")
+            return
         if self.channel:
             self.clipped += 1
             self._end_channel()
@@ -288,7 +294,8 @@ class Game:
         elif spell in ("Inner Fire", "Power Word: Fortitude"):
             self.buffs.add(spell)
         elif spell == "Power Word: Shield":
-            self.shield_until = self.now + 12
+            self.shield_until = self.now + 8
+            self.weakened_until = self.now + 15
         elif self.mob > 0:
             self.combat = True
             if spell in ("Shadow Word: Pain", "Devouring Plague"):
@@ -331,6 +338,7 @@ class Game:
         if not self.combat:
             self.hp = min(1, self.hp + .03 * dt)
         elif self.now > self.shield_until:
+            self.unshielded += dt * (self.now > self.weakened_until)
             self.hp = max(0, self.hp - self.mob_damage * dt)
         self.mana = min(1, self.mana + (.004 if self.combat else .03) * dt)
         self.lua.globals().tick(dt)

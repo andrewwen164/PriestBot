@@ -39,7 +39,7 @@ SPELL_GROUPS = (
         ("vampiric_embrace", "Your damage heals you"),
         ("wand", "Saves mana and finishes weak targets"))),
     ("Protection and buffs", (
-        ("shield", "Before a pull and when your health is low"),
+        ("shield", "Before a pull, and again when Weakened Soul is gone"),
         ("heal", "Leaves Shadowform to heal in an emergency"),
         ("shadowform", "Turned on again when it is missing"),
         ("inner_fire", "Renewed between fights"),
@@ -332,6 +332,10 @@ class App:
         ui.label(box, "Fighting", 11, bold=True).pack(fill="x")
         self._switch_row(box, "Shield before every pull", "Uses more mana, but protects your casts.",
                          self.cfg.shield_every_pull, lambda on: self._save(shield_every_pull=on))
+        self._switch_row(box, "Keep the shield up in fights",
+                         "Casts it again as soon as Weakened Soul is gone, so hits do not cut Mind Flay short. "
+                         "Not when saving mana or finishing with the wand.",
+                         self.cfg.shield_in_fight, lambda on: self._save(shield_in_fight=on))
         self._switch_row(box, "I have the Improved Shadow Word: Pain talent",
                          "Then the spell lasts 24 seconds instead of 18.",
                          self.cfg.pain_duration_s >= 24, lambda on: self._save(pain_duration_s=24.0 if on else 18.0))

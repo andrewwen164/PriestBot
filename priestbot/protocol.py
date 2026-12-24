@@ -87,7 +87,7 @@ class State:
     target_dead: bool | None = None
     target_attackable: bool | None = None
     shadowform: bool | None = None
-    shield: bool | None = None
+    shield: bool | None = None  # active, or not possible yet because of Weakened Soul
     inner_fire: bool | None = None
     fortitude: bool | None = None
     drinking: bool = False

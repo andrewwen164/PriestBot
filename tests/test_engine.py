@@ -9,7 +9,7 @@ from priestbot.protocol import ACTIONS, COOLDOWN_ACTIONS, State
 
 KEYS = {a: "x" for a in ACTIONS}
 FIGHT = State(hp=1, mana=1, target_hp=.9, target_exists=True, target_dead=False, target_attackable=True,
-              combat=True, shadowform=True, shield=None)
+              combat=True, shadowform=True, shield=True)
 
 
 def without(*names):
@@ -28,7 +28,10 @@ def decide(state, keys=KEYS, cfg=None, now=100.0, engine=None):
     ({"target_hp": .19}, "wand"),
     ({"target_hp": .08}, "sw_death"),
     ({"target_hp": .08, "hp": .55}, "wand"),
-    ({"hp": .45}, "shield"),
+    ({"hp": .45, "shield": None}, "shield"),
+    ({"shield": None}, "shield"),
+    ({"shield": None, "mana": .25}, "pain"),
+    ({"shield": None, "target_hp": .19}, "wand"),
     ({"hp": .45, "ready": without("shield")}, "mind_blast"),
     ({"hp": .25, "ready": without("shield")}, "shadowform"),
     ({"hp": .25, "ready": without("shield"), "shadowform": None}, "heal"),
@@ -43,7 +46,7 @@ def decide(state, keys=KEYS, cfg=None, now=100.0, engine=None):
     ({"combat": False, "mana": .2, "drinking": True}, None),
     ({"combat": False, "hp": .4, "drinking": True}, "food"),
     ({"combat": False, "shadowform": False}, "shadowform"),
-    ({"combat": False, "shadowform": None}, "shield"),
+    ({"combat": False, "shadowform": None, "shield": None}, "shield"),
 ])
 def test_priority(change, action):
     assert decide(replace(FIGHT, **change)).action == action

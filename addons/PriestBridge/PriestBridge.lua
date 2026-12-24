@@ -1,4 +1,4 @@
--- PriestBridge v1.4.0: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.5.0: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
 -- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
@@ -515,9 +515,9 @@ local function inCombat()
     return ok and value and true or false
 end
 -- "No" is only trustworthy out of combat, when auras are not restricted.
-local function hasBuff(name)
+local function hasBuff(name, filter)
     if not name or not AuraUtil or not AuraUtil.FindAuraByName then return UNKNOWN end
-    local ok, found = read(AuraUtil.FindAuraByName, name, 'player', 'HELPFUL')
+    local ok, found = read(AuraUtil.FindAuraByName, name, 'player', filter or 'HELPFUL')
     if not ok then return UNKNOWN end
     if found ~= nil then return YES end
     if inCombat() then return UNKNOWN end
@@ -528,6 +528,11 @@ local function hasBuff(name)
     return NO
 end
 local function buffFor(action) return hasBuff(spellName(SPELLS[action][1]) or SPELLS[action][2]) end
+-- Yes while a new shield is not needed or not possible, because Weakened Soul is still there.
+local function shieldState()
+    local weakened = hasBuff(spellName(6788) or 'Weakened Soul', 'HARMFUL')
+    return weakened == YES and YES or buffFor('shield')
+end
 local function shadowformState()
     local ok, form = read(GetShapeshiftForm)
     if ok and type(form) == 'number' and form > 0 then return YES end
@@ -699,7 +704,7 @@ local function collect()
         end
     end
     walkToBody(v.target_dead == YES and v.player_dead == 0 and v.combat == 0)
-    v.shadowform, v.shield = shadowformState(), buffFor('shield')
+    v.shadowform, v.shield = shadowformState(), shieldState()
     v.inner_fire, v.fortitude = buffFor('inner_fire'), buffFor('fortitude')
     v.drinking = flag(hasBuff('Drink') == YES or hasBuff('Refreshment') == YES)
     v.eating = flag(hasBuff('Food') == YES)
@@ -798,6 +803,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.4.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.5.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

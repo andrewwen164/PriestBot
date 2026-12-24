@@ -107,3 +107,14 @@ def test_screen_reader_follows_the_strip_when_it_moves():
     assert grabs == [1100, 168]  # the whole desktop once, then only the strip
     screen.at = (300, 100)
     assert reader.read().hp == 1
+
+
+def test_weakened_soul_counts_as_shielded():
+    game = Game()
+    lua = game.lua
+    for name, expected in (("Weakened Soul", True), ("Power Word: Shield", True), ("Renew", False)):
+        lua.globals().AuraUtil.FindAuraByName = lua.eval(
+            f"function(name, unit, filter) if name == '{name}' and filter == "
+            f"'{'HARMFUL' if name == 'Weakened Soul' else 'HELPFUL'}' then return name end end")
+        game.advance(.1)
+        assert decode(game.screenshot(), None)[0].shield is expected

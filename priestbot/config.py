@@ -37,6 +37,7 @@ class Config:
     keys: dict[str, str] = field(default_factory=dict)  # only keys typed in by hand
     # All thresholds are fractions of the full bar.
     shield_every_pull: bool = True
+    shield_in_fight: bool = True   # again as soon as Weakened Soul is gone
     shield_below: float = 0.50     # emergency Power Word: Shield
     heal_below: float = 0.30       # leave Shadowform and Flash Heal if Shield is not available
     vampiric_below: float = 0.90   # Vampiric Embrace only when there is something to heal

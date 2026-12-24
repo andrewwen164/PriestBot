@@ -75,3 +75,20 @@ def test_dead_keyboard_stops_the_bot():
     game.press = lambda key: None
     bot = play(game, 60)
     assert ("log", "Stopped: WoW is not reacting to key presses") in bot.out
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("latency", [.05, .3])
+def test_the_shield_comes_back_when_weakened_soul_is_gone(latency, hidden):
+    """A long fight. At most one Mind Flay may finish first."""
+    game = Game(latency=latency, hide_cooldowns=hidden, hide_spell_ids=hidden, mob_damage=.005)
+    hit = game._hit
+
+    def weaker_hit(damage):
+        game.mana = 1  # low mana is another rule
+        hit(damage / 6)
+    game._hit = weaker_hit
+    play(game, 75)
+    casts = [at for at, spell in game.log if spell == "Power Word: Shield"]
+    assert len(casts) >= 3 and max(b - a for a, b in zip(casts, casts[1:])) < 19.5, casts
+    assert game.refused == 0 and game.clipped == 0

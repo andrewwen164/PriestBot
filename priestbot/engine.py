@@ -490,6 +490,9 @@ class ShadowEngine:
             return Decision("sw_death", "Target is almost dead")
         if not (has_wand and s.target_hp <= cfg.wand_finish_below):
             spend = not self.saving_mana
+            # Hits delay Mind Blast and cut Mind Flay short, unless a shield takes them.
+            if engaged and spend and cfg.shield_in_fight and self._shield_available(s, can, now):
+                return Decision("shield", "Protecting your casts")
             if spend and can("mind_blast"):
                 return Decision("mind_blast", "Mind Blast is ready")
             if now >= self.pain_until and s.mana >= .1 and s.target_hp > .3 and can("pain"):

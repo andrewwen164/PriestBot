@@ -1,4 +1,4 @@
-# PriestBot 1.4
+# PriestBot 1.5
 
 Plays a level 40 Shadow Priest in WoW Forever: finds a target, walks into range, runs the rotation,
 loots, rests and repeats. It can patrol a route you recorded.
@@ -76,6 +76,7 @@ be read, PriestBot says so and looting pauses until your bags change.
 | When | Press |
 |---|---|
 | Before a pull | Rest if low, then Shadowform, Inner Fire, Fortitude, Power Word: Shield |
+| In a fight, when Weakened Soul is gone | Power Word: Shield, unless saving mana or finishing with the wand |
 | Always first | Mind Blast when ready |
 | | Shadow Word: Pain when missing |
 | Below 90% health | Vampiric Embrace |
@@ -84,7 +85,7 @@ be read, PriestBot says so and looting pauses until your bags change.
 | Target below 20%, or mana below 30% | Wand (Pain stays up when only mana is low) |
 | Target below 10% and you above 60% | Shadow Word: Death |
 | Two or more enemies attack and you below 65% | Psychic Scream |
-| You below 50% | Power Word: Shield |
+| You below 50% | Power Word: Shield, whatever your mana |
 | You below 30%, no shield available | Leave Shadowform, Flash Heal |
 
 ## How timing works
