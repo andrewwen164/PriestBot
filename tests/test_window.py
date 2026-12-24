@@ -1,8 +1,10 @@
 """The window opens, explains the next step, and saves what the player changes."""
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from priestbot.overlay import HotkeyFilter
 from priestbot.protocol import Pose, State
 from priestbot.setup_check import Setup
 
@@ -102,14 +104,99 @@ def test_recording_a_route(app):
         app.events.put(("setup", (Setup(True, True, None, KEYS), State(1, 1, 0, pose=Pose(x, 0, 7, 0)))))
         app._poll()
     walk(0)
-    app.events.put(("record", None))
+    app.events.put(("hotkey", "record"))
     for x in range(0, 41, 4):
         walk(x)
     assert "Recording: 40 yards" in app.route_message["text"]
-    app.events.put(("record", None))
+    app.events.put(("hotkey", "record"))
     app._poll()
     assert app.cfg.route["map"] == 7 and "Saved: 40 yards" in app.route_message["text"]
-    app.show("Play")
-    app.events.put(("record", None))  # F10 may be one of the player's own keys
+    assert app.overlay.visible and "Shift+F6 turns patrol on" in app.overlay.status["text"]
+    app.events.put(("hotkey", "patrol"))
     app._poll()
-    assert app.recorder is None
+    assert app.cfg.patrol and app.patrol_switch.value and app.overlay.patrol.text.startswith("Patrol: on")
+
+
+def test_overlay_controls(app, monkeypatch):
+    monkeypatch.setattr(app, "_work", lambda *args: None)
+    app.events.put(("hotkey", "overlay"))
+    app.events.put(("hotkey", "patrol"))
+    app._poll()
+    overlay = app.overlay
+    assert overlay.visible and not app.cfg.patrol and "Record a route first" in overlay.status["text"]
+    app.events.put(("setup", (Setup(True, True, None, KEYS), State(1, 1, 0))))
+    overlay.mode.press()
+    app.listener = app.listener or SimpleNamespace(stop=lambda: None)
+    app._poll()
+    assert app.mode.get() == "live" and overlay.start.text.startswith("Start playing")
+    overlay.start.press()
+    app._poll()
+    assert app.running and overlay.start.text.startswith("Stop")
+    overlay.mode.press()  # not while it plays
+    assert app.mode.get() == "live"
+    overlay.start.press()
+    assert app.stop.is_set()
+    overlay._grab(SimpleNamespace(x_root=overlay.at[0] + 5, y_root=overlay.at[1] + 5))
+    overlay._drag(SimpleNamespace(x_root=105, y_root=65))
+    overlay._drop(None)
+    assert app.cfg.overlay_at == [100, 60]
+    overlay.place(99999, -99999)
+    assert overlay.at[0] < app.root.winfo_screenwidth() and overlay.at[1] >= app.root.winfo_vrooty()
+    app.toggle_overlay()
+    assert not overlay.visible and app.cfg.overlay is False
+
+
+def test_a_held_hotkey_counts_once():
+    now = [0.0]
+    keys = HotkeyFilter(lambda: now[0])
+    seen = []
+    for _ in range(40):  # Windows repeats a held key
+        seen.append(keys.pressed("f6"))
+        now[0] += .1 if len(seen) > 1 else .5
+    assert [k for k in seen if k] == ["f6"]
+    now[0] += 1
+    keys.pressed("shift")
+    assert keys.pressed("f6") == "shift+f6"
+    keys.released("shift")
+    now[0] += 1
+    assert keys.pressed("f6") == "f6"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
+def test_clicking_the_overlay_leaves_the_game_active(app):
+    """A real mouse click, with another program's window in the WoW window's place."""
+    import ctypes
+    import subprocess
+    import time
+    user32 = ctypes.WinDLL("user32")
+    game = subprocess.Popen([sys.executable, "-c", "import tkinter as t; r=t.Tk(); r.title('game'); "
+                             "r.geometry('900x600+0+0'); r.after(500, r.focus_force); r.mainloop()"])
+
+    def wait(done):
+        until = time.monotonic() + 20
+        while not done() and time.monotonic() < until:
+            app.root.update()
+            time.sleep(.02)
+        assert done()
+    pid = ctypes.c_ulong()
+
+    def in_front():
+        user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+        return pid.value
+    try:
+        wait(lambda: in_front() == game.pid)
+        app.overlay.place(100, 100)
+        app._show_overlay(True)
+        app.root.update()
+        assert in_front() == game.pid
+        button = app.overlay.mode
+        user32.SetCursorPos(button.winfo_rootx() + 40, button.winfo_rooty() + 12)
+        user32.mouse_event(2, 0, 0, 0, 0)
+        user32.mouse_event(4, 0, 0, 0, 0)
+        wait(lambda: app.mode.get() == "live")
+        for _ in range(20):
+            app.root.update()
+            time.sleep(.02)
+        assert in_front() == game.pid
+    finally:
+        game.kill()

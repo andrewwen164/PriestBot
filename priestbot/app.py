@@ -1,4 +1,4 @@
-"""The PriestBot window. F8 starts or stops, F9 stops at once."""
+"""The PriestBot window. F8 starts or stops, F9 stops at once, F7 shows the overlay."""
 from __future__ import annotations
 
 import json
@@ -17,6 +17,7 @@ from .bot import Bot, Watcher
 from .config import Config
 from .keybindings import ACTION_LABELS, binding_from_event, normalize_binding
 from .loot import QUALITIES, USEFUL_ITEMS, parse_items, signature
+from .overlay import HotkeyFilter, Overlay
 from .protocol import State
 from .setup_check import DONE, TODO, WARNING, Setup, addon_is_current, next_step, steps
 
@@ -24,6 +25,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 LOG_PATH = ROOT_DIR / "priestbot.log"
 WINDOWS = sys.platform == "win32"
 TURN_S = .3  # when turning without the walking support, in background mode
+NOTICE_S = 6.0  # how long the overlay shows an answer about the route
+HOTKEYS = {"f8": "toggle", "f6": "record", "shift+f6": "patrol", "f7": "overlay"}
 SCREENS = ("Play", "Spells", "Moving", "Looting", "Settings", "Help")
 
 SPELL_GROUPS = (
@@ -93,7 +96,13 @@ class App:
         self.live = False  # the current run presses keys
         self.recorder: patrol.Recorder | None = None
         self.outcome = ""  # why the last run ended
+        self.notice, self.notice_until = "", 0.0
         self._build()
+        self.overlay = Overlay(root, self.cfg.overlay_at, lambda x, y: self._save(overlay_at=[x, y]),
+                               lambda: self.toggle(from_game=True), self.switch_mode, self.toggle_recording,
+                               self.toggle_patrol, self.toggle_overlay)
+        self._update_overlay()
+        self.overlay.show(self.cfg.overlay)
         self._show_update_result()
         if WINDOWS:
             self._windows_icon()
@@ -159,8 +168,12 @@ class App:
 
         self.start_button = ui.Button(page, "Start", self.toggle, ui.GREEN, size=15, height=58)
         self.start_button.pack(fill="x")
-        ui.label(page, "F8 starts and stops from inside the game. F9 always stops at once.", 9,
-                 ui.MUTED).pack(pady=(ui.px(4), ui.px(10)))
+        keys = tk.Frame(page, bg=ui.BG)
+        keys.pack(fill="x", pady=(ui.px(4), ui.px(10)))
+        self.overlay_button = ui.Button(keys, "Show overlay in WoW   F7", self.toggle_overlay, ui.LINE, 9, 30, 200)
+        self.overlay_button.pack(side="right")
+        ui.label(keys, "In the game: F8 starts and stops. F9 always stops at once.", 9,
+                 ui.MUTED, wrap=340).pack(side="left")
 
         meters = tk.Frame(page, bg=ui.BG)
         meters.pack(fill="x", pady=(0, ui.px(10)))
@@ -223,14 +236,15 @@ class App:
         box = ui.card(page)
         self._switch_row(box, "Look around for enemies", "Turns in a circle when there is no enemy in front of you.",
                          self.cfg.search, lambda on: self._change_moving(search=on))
-        self._switch_row(box, "Walk to enemies", "Walks until your first spell reaches the enemy. Gives up after "
+        self.walk_switch = self._switch_row(box, "Walk to enemies", "Walks until your first spell reaches the enemy. Gives up after "
                          "10 seconds.", self.cfg.walk, lambda on: self._change_moving(walk=on))
-        self._switch_row(box, "Patrol my route", "Walks your route back and forth between fights.",
-                         self.cfg.patrol, lambda on: self._change_moving(patrol=on))
+        self.patrol_switch = self._switch_row(
+            box, "Patrol my route", "Walks your route back and forth between fights. Shift+F6 in the game does the same.",
+            self.cfg.patrol, lambda on: self._change_moving(patrol=on))
         box = ui.card(page)
         ui.label(box, "Your patrol route", 11, bold=True).pack(fill="x")
-        ui.label(box, "Stay on this screen, go to WoW and press F10. Walk the way you want PriestBot to walk, then "
-                      "press F10 again. The buttons here do the same.", 9, ui.MUTED, wrap=540).pack(fill="x")
+        ui.label(box, "In WoW, press F6. Walk the way you want PriestBot to walk, then press F6 again. "
+                      "The button here does the same.", 9, ui.MUTED, wrap=540).pack(fill="x")
         self.route_map = tk.Canvas(box, height=ui.px(190), bg=ui.BG, bd=0, highlightthickness=0)
         self.route_map.pack(fill="x", pady=ui.px(8))
         self.route_map.bind("<Configure>", lambda _: self._draw_route())
@@ -376,7 +390,9 @@ class App:
                 "Double-click the PriestBot icon on your desktop.",
                 "On the Play screen, follow the checklist until every line has a green tick.",
                 "Choose Practice to watch what it would do, or Play for me to let it fight.",
-                "Press Start, or F8 inside the game. Press F9 to stop at any time."), 1):
+                "Press Start, or F8 inside the game. Press F9 to stop at any time.",
+                "In the game, F7 shows a small overlay with all controls, F6 records a route and Shift+F6 "
+                "switches patrol on or off."), 1):
             ui.label(box, f"{i}.  {text}", 10, wrap=540).pack(fill="x", pady=ui.px(2))
         for title, detail, button, command in (
                 ("Update PriestBot", "Choose the new PriestBot ZIP. Do not unpack it. Your settings are kept.",
@@ -579,12 +595,25 @@ class App:
         self._save(**changes)
         self._refresh()
 
+    def toggle_patrol(self) -> None:
+        on = not self.cfg.patrol
+        if on and not patrol.usable(self.cfg.route):
+            self._describe_route("Record a route first, with F6.")
+            return
+        # Patrol is walking, so it needs that switch too.
+        self._change_moving(patrol=on, walk=self.cfg.walk or on)
+        self.walk_switch.set(self.cfg.walk)
+        self.patrol_switch.set(on)
+        self._notify(("Patrol is on." if self.running else "Patrol is on. F8 starts PriestBot.") if on
+                     else "Patrol is off.")
+
     def toggle_recording(self) -> None:
         if self.recorder:
             recorder, self.recorder = self.recorder, None
             try:
                 self._save(route=recorder.finish())
                 self._describe_route()
+                self._notify(self.route_message["text"] + ("" if self.cfg.patrol else " Shift+F6 turns patrol on."))
             except ValueError as exc:
                 self._describe_route(str(exc))
         elif self.running:
@@ -621,8 +650,9 @@ class App:
         yards = f"{patrol.length(route):.0f} yards"
         if problem:
             text = problem
+            self._notify(problem)
         elif self.recorder:
-            text = f"Recording: {yards}. Press F10 when you are at the end."
+            text = f"Recording: {yards}. Press F6 when you are at the end."
         elif route:
             text = f"Saved: {yards}."
         else:
@@ -631,6 +661,55 @@ class App:
         self.record_button.set("Finish recording" if self.recorder else "Record a new route" if route
                                else "Start recording", ui.RED if self.recorder else ui.PURPLE)
         self._draw_route()
+
+    # ----------------------------------------------------------------- overlay
+    def _notify(self, text: str) -> None:
+        """An answer for the player, who may only see the overlay."""
+        self.notice, self.notice_until = text, time.monotonic() + NOTICE_S
+
+    def toggle_overlay(self) -> None:
+        self._show_overlay(not self.cfg.overlay)
+
+    def _show_overlay(self, on: bool) -> None:
+        if on != self.cfg.overlay:
+            self._save(overlay=on)
+        self._update_overlay()
+        self.overlay.show(on)
+
+    def switch_mode(self) -> None:
+        if self.running:
+            self._notify("Stop PriestBot first.")
+        else:
+            self.mode.set("practice" if self.mode.get() == "live" else "live")
+
+    def _update_overlay(self) -> None:
+        self.overlay_button.set(f"{'Hide' if self.cfg.overlay else 'Show'} overlay in WoW   F7")
+        title, hint, color = self.status["text"], self.hint["text"], ui.TEXT
+        if time.monotonic() < self.notice_until:
+            title, hint, color = self.notice, "", ui.AMBER
+        elif self.recorder:
+            title, hint, color = self.route_message["text"], "", ui.AMBER
+        button = self.start_button
+        self.overlay.update(title, hint, color, (button.text, button.color), self.mode.get(), self.running,
+                            self.recorder is not None, self.cfg.patrol)
+
+    def _hotkey(self, name: str) -> None:
+        """A key pressed anywhere in Windows. All but F8 count only in WoW or here."""
+        if name == "toggle":
+            self.toggle(from_game=True)
+        elif not self._in_front():
+            return
+        elif name == "overlay":
+            self.toggle_overlay()
+        else:
+            self._show_overlay(True)  # so that the answer can be seen in the game
+            {"record": self.toggle_recording, "patrol": self.toggle_patrol}[name]()
+
+    def _in_front(self) -> bool:
+        if not WINDOWS or self.root.focus_get() is not None:
+            return True
+        from .input_control import game_has_focus
+        return game_has_focus(self.cfg.allowed_processes)
 
     def _draw_route(self) -> None:
         canvas = self.route_map
@@ -715,7 +794,7 @@ class App:
             self.stop.set()
             return
         if self.recorder:
-            self._describe_route("Finish or stop recording first, with F10.")
+            self._describe_route("Finish recording first, with F6.")
             return
         self.show("Play")
         s, todo = self.setup, next_step(self._steps())
@@ -796,18 +875,23 @@ class App:
         try:
             from pynput import keyboard
 
+            keys = HotkeyFilter(time.monotonic)
+
             def on_press(key):
                 if key == keyboard.Key.f9:
                     self.stop.set()  # directly, without waiting for the window
-                elif key == keyboard.Key.f8:
-                    self.events.put(("toggle", None))
-                elif key == keyboard.Key.f10:
-                    self.events.put(("record", None))
-            listener = keyboard.Listener(on_press=on_press)
+                    return
+                hotkey = keys.pressed(getattr(key, "name", None) or "")
+                if hotkey in HOTKEYS:
+                    self.events.put(("hotkey", HOTKEYS[hotkey]))
+
+            def on_release(key):
+                keys.released(getattr(key, "name", None) or "")
+            listener = keyboard.Listener(on_press=on_press, on_release=on_release)
             listener.start()
             self.listener = listener
         except Exception as exc:
-            self.log(f"F8 and F9 are not available: {exc}")
+            self.log(f"The keys F6 to F9 are not available: {exc}")
 
     # ------------------------------------------------------- watching the setup
     def start_watching(self) -> None:
@@ -847,11 +931,8 @@ class App:
                     latest, self.keys = value
                 elif kind == "setup":
                     setup = value
-                elif kind == "toggle":
-                    self.toggle(from_game=True)
-                elif kind == "record":
-                    if self.recorder or self.screen == "Moving":
-                        self.toggle_recording()
+                elif kind == "hotkey":
+                    self._hotkey(value)
                 elif kind == "died":
                     self._died()
                 elif kind == "discord":
@@ -869,6 +950,7 @@ class App:
                 self.keys = self.setup.keys
             self._show_state(state)
             self._refresh()
+        self._update_overlay()
         self.root.after(100, self._poll)
 
     def _show_status(self, text: str) -> None:

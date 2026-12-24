@@ -18,3 +18,14 @@ jobs:
           python -m pip install -r requirements.txt pytest lupa
       - name: Run tests
         run: xvfb-run -a python -m pytest -q
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test prerequisites
+        run: python -m pip install -r requirements.txt pytest lupa
+      - name: Run the window tests
+        run: python -m pytest -q tests/test_window.py tests/test_app_parts.py

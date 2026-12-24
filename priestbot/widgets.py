@@ -116,6 +116,11 @@ class Switch(Clickable):
         self.value, self.changed = value, command
         super().__init__(parent, px(40), px(22), self._flip)
 
+    def set(self, value: bool) -> None:
+        if value != self.value:
+            self.value = value
+            self.draw()
+
     def _flip(self) -> None:
         self.value = not self.value
         self.draw()

@@ -379,6 +379,7 @@ class ShadowEngine:
             return Decision(None, "Target down, checking whether combat is over")
         if now - self.no_target_since > NO_TARGET_STOP_S:
             return Decision(None, "No enemy found for five minutes", stop=True)
+        self.patrolling = self.patrolling and self.cfg.patrol  # it can be switched off on the way
         if self.patrolling and not s.combat:
             return self._patrol(s, can, now)
         look_around = self.cfg.search and self._can_turn

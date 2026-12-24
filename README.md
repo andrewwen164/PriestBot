@@ -1,4 +1,4 @@
-# PriestBot 1.3
+# PriestBot 1.4
 
 Plays a level 40 Shadow Priest in WoW Forever: finds a target, walks into range, runs the rotation,
 loots, rests and repeats. It can patrol a route you recorded.
@@ -16,6 +16,22 @@ loots, rests and repeats. It can patrol a route you recorded.
 4. Choose **Practice** (shows what it would press) or **Play for me** (presses your keys).
 5. Press **Start**, or **F8** in the game. **F9** always stops at once.
 
+## Keys in the game
+
+| Key | What it does |
+| --- | --- |
+| F6 | Starts recording a patrol route, and finishes it |
+| Shift+F6 | Switches patrol on or off, also while PriestBot plays |
+| F7 | Shows or hides the overlay |
+| F8 | Starts or stops PriestBot |
+| F9 | Always stops at once |
+
+The overlay is a small window on top of WoW with buttons for the same things and for choosing Practice or
+Play for me. Drag it by its text. Clicking it leaves WoW active. Keep it off the coloured strip in the
+corner. If it stays behind WoW, set WoW's display mode to Windowed (Fullscreen).
+
+## Spell keys
+
 Keys are read from your action bars. If one is wrong, click it on the **Spells** screen and press the
 right key. Spells without a key are skipped. For the wand, a macro with `/cast !Shoot` is safest.
 Food and water are found on an English client; elsewhere, set their keys yourself.
@@ -28,7 +44,7 @@ The **Moving** screen has three switches. They need WoW as the active window.
 - **Walk to enemies:** the addon puts three small coloured squares on your target's nameplate. PriestBot
   finds them on the screen and walks there until your first spell is in range. It gives up after 10 seconds
   or three jumps. Enemy nameplates must be on (V in WoW). It never chases an enemy it is already fighting.
-- **Patrol my route:** on this screen, press **F10** in the game, walk the route, press **F10** again. PriestBot
+- **Patrol my route:** press **F6** in the game, walk the route, press **F6** again. PriestBot
   walks it back and forth, pressing Tab on the way, and looks all around every 60 yards. After a fight it goes
   back to the nearest point. It stops if something blocks the way or you are more than 45 yards away.
 
@@ -105,6 +121,7 @@ python tools/build_release.py
 | `priestbot/bot.py` | Connects screen, engine and keyboard |
 | `priestbot/looting.py` | Gets to the body and opens it |
 | `priestbot/loot.py` | Writes your loot rules into the addon |
+| `priestbot/overlay.py` | The small window on top of WoW |
 | `priestbot/setup_check.py` | The checklist |
 | `priestbot/app.py`, `priestbot/widgets.py` | The window |
 
