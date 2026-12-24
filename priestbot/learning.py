@@ -133,7 +133,8 @@ def game_client_point(x: int, y: int, allowed_processes: list[str]):
 def observation_dict(obs) -> dict:
     return {name: getattr(obs, name, None) for name in (
         "hp", "mana", "target_hp", "casting", "error", "error_seq",
-        "shield_aura", "pain_aura", "success_spell", "success_seq", "target_seq")}
+        "shield_aura", "pain_aura", "success_spell", "success_seq", "target_seq",
+        "fortitude_aura", "inner_fire_aura", "target_exists", "target_dead")}
 
 
 def _jsonl_write(file, obj):

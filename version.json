@@ -1,4 +1,4 @@
 {
-  "version": "0.23.3",
-  "description": "Classic Priest desktop shortcut icon cache repair; existing combat and Learning Mode unchanged."
+  "version": "0.26.0",
+  "description": "Full target-state telemetry: separate existence/death flags, 0.001% HP preservation and safe zero-HP handling. Retains v0.25.4 healing, Fortitude and Inner Fire."
 }

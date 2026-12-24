@@ -22,8 +22,9 @@ from .keybindings import ACTION_LABELS, validate_bindings
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("PriestBot 0.23.3 - Farming Demonstrations")
-        root.geometry("1010x1020")
+        root.title("PriestBot 0.26.0 - Attended Farmer")
+        root.geometry("945x840")
+        root.minsize(760, 700)
         if sys.platform == "win32":
             try:
                 from .icon_asset import create_priest_icon
@@ -43,8 +44,12 @@ class App:
         self.shield = tk.BooleanVar(value=self.cfg.use_shield)
         self.pain = tk.BooleanVar(value=self.cfg.use_pain)
         self.heal = tk.BooleanVar(value=self.cfg.use_heal)
+        self.renew = tk.BooleanVar(value=self.cfg.use_renew)
+        self.fortitude = tk.BooleanVar(value=self.cfg.use_fortitude)
+        self.inner_fire = tk.BooleanVar(value=self.cfg.use_inner_fire)
         self.melee_oom = tk.BooleanVar(value=self.cfg.melee_when_oom)
         self.movement = tk.BooleanVar(value=self.cfg.enable_movement)
+        self.stationary_tracking = tk.BooleanVar(value=self.cfg.enable_stationary_tracking)
         self.processes = tk.StringVar(value=", ".join(self.cfg.allowed_processes))
         self.learn_record = tk.BooleanVar(value=self.cfg.learning_record_gameplay)
         self.learn_corrections = tk.BooleanVar(value=self.cfg.learning_record_corrections)
@@ -62,7 +67,7 @@ class App:
         self.vision_training_running = False
         self.state_text = tk.StringVar(value="Idle. Press F7 in WoW to capture calibration image.")
         self.values_text = tk.StringVar(value="HP --  |  Mana --  |  Target --")
-        self.aura_text = tk.StringVar(value="Shield: --   |   Pain: --   |   Last confirmed cast: --")
+        self.aura_text = tk.StringVar(value="Shield: -- | Pain: -- | Fortitude: -- | Inner Fire: -- | Last cast: --")
         self.target_text = tk.StringVar(value="Target generation: --   |   Spell events: --")
         self.decision_text = tk.StringVar(value="Decision: idle")
         self.calibration_text = tk.StringVar(value="Bar calibration: " + self.calibration_summary())
@@ -96,35 +101,48 @@ class App:
             self.log("Shortcut icon refresh failed: " + str(exc))
 
     def build(self):
-        frame=ttk.Frame(self.root, padding=15)
+        frame=ttk.Frame(self.root, padding=12)
         frame.pack(fill="both",expand=True)
-        ttk.Label(frame, text="PriestBot — WoW private server",font=("Segoe UI",17,"bold")).pack(anchor="w")
-        ttk.Label(frame,text="F6: verify addon telemetry / F7: manual screenshot / F8: start or pause / F9: stop",
-                  font=("Segoe UI",10)).pack(anchor="w",pady=(2,13))
+        ttk.Label(frame, text="PriestBot — Attended Farmer",font=("Segoe UI",17,"bold")).pack(anchor="w")
+        ttk.Label(frame,text="F6 verify  ·  F7 calibrate  ·  F8 start/pause  ·  F9 emergency stop",
+                  font=("Segoe UI",10)).pack(anchor="w",pady=(2,8))
         ttk.Label(frame,textvariable=self.state_text,wraplength=770,
                   font=("Segoe UI",10,"bold")).pack(anchor="w",pady=4)
         ttk.Label(frame,textvariable=self.values_text).pack(anchor="w",pady=3)
-        dashboard=ttk.LabelFrame(frame,text="Live decision dashboard",padding=8)
+        dashboard=ttk.LabelFrame(frame,text="Live telemetry and decisions",padding=8)
         dashboard.pack(fill="x", pady=(5, 7))
         for variable in (self.aura_text,self.target_text,self.decision_text):
             ttk.Label(dashboard,textvariable=variable,wraplength=840).pack(anchor="w",pady=1)
-        row=ttk.Frame(frame);row.pack(fill="x",pady=9)
-        ttk.Button(row,text="Test addon (F6)",command=self.verify_addon).pack(side="left",padx=3)
-        ttk.Button(row,text="Manual calibration (F7)",command=self.capture).pack(side="left",padx=3)
+        # Primary actions remain visible, including emergency stop, on every tab.
+        row=ttk.Frame(frame);row.pack(fill="x",pady=(5,6))
         ttk.Button(row,text="Start / Pause (F8)",command=self.toggle).pack(side="left",padx=3)
         ttk.Button(row,text="PANIC STOP (F9)",command=self.panic).pack(side="left",padx=3)
-        ttk.Button(row,text="Configure spell keys",command=self.configure_keys).pack(side="left",padx=3)
-        ttk.Button(row,text="Show config.json",command=self.show_config).pack(side="left",padx=3)
-        updates = ttk.LabelFrame(frame, text="Installation & updates", padding=8)
+        ttk.Button(row,text="Verify addon (F6)",command=self.verify_addon).pack(side="left",padx=3)
+        ttk.Button(row,text="Export diagnostic ZIP",command=self.export_diagnostics).pack(side="left",padx=3)
+        ttk.Checkbutton(frame,text="Enable REAL key presses (OFF every launch; verify dry-run first)",
+                        variable=self.live,command=self.store_flags).pack(anchor="w",pady=(0,7))
+        tabs=ttk.Notebook(frame)
+        tabs.pack(fill="x",pady=(0,8))
+        farm=ttk.Frame(tabs,padding=11)
+        record=ttk.Frame(tabs,padding=11)
+        setup=ttk.Frame(tabs,padding=11)
+        tabs.add(farm,text="Farm")
+        tabs.add(record,text="Record & Review")
+        tabs.add(setup,text="Setup & Tools")
+        updates = ttk.LabelFrame(setup, text="Installation & updates", padding=8)
         updates.pack(fill="x", pady=(4, 5))
         for label, callback in (
             ("Update from ZIP...", self.update_from_zip),
             ("Install / repair PriestBridge", self.reinstall_addon),
-            ("Change WoW AddOns folder", self.change_addon_folder),
-            ("Recreate desktop shortcut", self.recreate_shortcut),
         ):
             ttk.Button(updates, text=label, command=callback).pack(side="left", padx=(0, 6))
-        learn_row = ttk.LabelFrame(frame, text="Learning Mode (record / demonstrate / evaluate)", padding=8)
+        self._command_menu(updates,"More maintenance ▾",(
+            ("Manual calibration (F7)",self.capture),
+            ("Change WoW AddOns folder",self.change_addon_folder),
+            ("Recreate desktop shortcut",self.recreate_shortcut),
+            ("Show config.json",self.show_config),
+        )).pack(side="left",padx=(0,6))
+        learn_row = ttk.LabelFrame(record, text="Demonstration capture", padding=8)
         learn_row.pack(fill="x", pady=(5, 5))
         for i, (label, value) in enumerate((("Record game telemetry/screenshots", self.learn_record),
                                             ("Record manual movement corrections", self.learn_corrections),
@@ -133,80 +151,91 @@ class App:
                                             ("Auto-train candidates after sessions", self.learn_auto))):
             ttk.Checkbutton(learn_row, text=label, variable=value, command=self.store_flags).grid(
                 row=i // 2, column=i % 2, sticky="w", padx=(0, 12), pady=2)
-        learn_buttons = ttk.Frame(frame)
-        learn_buttons.pack(fill="x", pady=(1, 4))
-        for label, callback in (("Start/stop demonstration", self.toggle_demonstration),
-                                ("Demonstration keys", self.configure_demo_keys),
-                                ("Pause / resume input logging", self.pause_demo_input),
-                                ("Train candidate now", self.train_now),
-                                ("Evaluation dashboard", self.view_evaluation),
-                                ("Data coverage", self.view_coverage),
-                                ("Approve advisory", self.approve_advisory),
-                                ("Open learning data", self.open_learning_data)):
-            ttk.Button(learn_buttons,text=label,command=callback).pack(side="left", padx=(0, 6))
-        vision_buttons=ttk.Frame(frame); vision_buttons.pack(fill="x",pady=(0,4))
-        for label, callback in (("Train temporal vision", self.train_temporal),
-                                ("Vision evaluation / coverage", self.view_vision)):
-            ttk.Button(vision_buttons,text=label,command=callback).pack(side="left",padx=(0,8))
-        ttk.Label(vision_buttons,text="3-frame RGB + simultaneous keys/mouse; GPU optional; candidate-only").pack(side="left")
-        ttk.Button(learn_row, text="Action semantics — bindings and confirmed uses",
-                   command=self.view_semantics).grid(row=3, column=0, columnspan=2,
-                                                      sticky="w", pady=(6,0))
-        ttk.Button(learn_row, text="Farming demonstrations — targets / spells / loot",
-                   command=self.view_farming).grid(row=4, column=0, columnspan=2,
-                                                     sticky="w", pady=(4,0))
-        options=ttk.Frame(frame); options.pack(fill="x",pady=(10,0))
+        learn_buttons = ttk.Frame(record)
+        learn_buttons.pack(fill="x", pady=(3, 8), before=learn_row)
+        ttk.Button(learn_buttons,text="Start / Stop demonstration",
+                   command=self.toggle_demonstration).pack(side="left",padx=(0,8))
+        ttk.Button(learn_buttons,text="Pause / Resume input logging",
+                   command=self.pause_demo_input).pack(side="left",padx=(0,8))
+        self._command_menu(learn_buttons,"Review data ▾",(
+            ("Farming: targets, spells and loot",self.view_farming),
+            ("Action semantics / bindings",self.view_semantics),
+            ("Evaluation dashboard",self.view_evaluation),
+            ("Data coverage",self.view_coverage),
+            ("Vision evaluation / coverage",self.view_vision),
+            ("Open learning-data folder",self.open_learning_data),
+        )).pack(side="left")
+        vision_buttons=ttk.Frame(record); vision_buttons.pack(fill="x",pady=(0,4))
+        self._command_menu(vision_buttons,"Training tools ▾",(
+            ("Demonstration keys",self.configure_demo_keys),
+            ("Train candidate now",self.train_now),
+            ("Train temporal vision",self.train_temporal),
+            ("Approve advisory (read-only)",self.approve_advisory),
+        )).pack(side="left",padx=(0,8))
+        ttk.Label(vision_buttons,text="Training models are advisory-only; GPU optional.").pack(side="left")
+        options=ttk.Frame(farm); options.pack(fill="x",pady=(1,6))
         ttk.Label(options,text="Main damage spell:").pack(side="left",padx=(0,8))
         mode=ttk.Combobox(options,textvariable=self.damage_mode,values=["smite", "wand", "mind_blast_wand", "melee"],
                           state="readonly",width=19)
         mode.pack(side="left")
         mode.bind("<<ComboboxSelected>>",lambda _: self.store_flags())
-        ttk.Label(options,text="Mind Blast opener: Mind Blast → Pain → Shoot (wand)").pack(side="left",padx=(14,0))
-        flags=ttk.Frame(frame); flags.pack(fill="x",pady=4)
-        for label,var in (("Shield",self.shield),("Shadow Word: Pain",self.pain),
-                          ("Lesser Heal",self.heal),("Melee when OOM",self.melee_oom)):
-            ttk.Checkbutton(flags,text=label,variable=var,command=self.store_flags).pack(side="left",padx=(0,14))
-        ttk.Checkbutton(frame, text="Experimental movement: short W steps for range errors; right turns for facing errors (OFF by default)",
-                        variable=self.movement, command=self.store_flags).pack(anchor="w", pady=3)
-        ttk.Checkbutton(frame,text="Enable real key presses (UNSAFE until bar detection is calibrated)",
-                        variable=self.live,command=self.store_flags).pack(anchor="w",pady=7)
-        ttk.Checkbutton(frame,text="Allow drinking when mana is low (requires drink macro on key 5)",
-                        variable=self.drink,command=self.store_flags).pack(anchor="w",pady=3)
-        source_row = ttk.Frame(frame); source_row.pack(fill="x", pady=(8, 4))
+        ttk.Button(options,text="Spell key bindings...",command=self.configure_keys).pack(side="left",padx=(14,0))
+        flags=ttk.LabelFrame(farm,text="Rotation",padding=7); flags.pack(fill="x",pady=(0,6))
+        for index,(label,var) in enumerate((("Shield",self.shield),("Shadow Word: Pain",self.pain),
+                                            ("Heal / Lesser Heal (60% default)",self.heal),
+                                            ("Renew between pulls (<80% default)",self.renew),
+                                            ("Fortitude between pulls",self.fortitude),
+                                            ("Inner Fire between pulls",self.inner_fire),
+                                            ("Melee when OOM",self.melee_oom),
+                                            ("Drink between pulls",self.drink))):
+            ttk.Checkbutton(flags,text=label,variable=var,command=self.store_flags).grid(
+                row=index//3, column=index%3, sticky="w", padx=(0,18), pady=2)
+        ttk.Checkbutton(setup, text="Experimental walking/turning on range errors (not for stationary farming)",
+                        variable=self.movement, command=self.store_flags).pack(anchor="w", pady=4)
+        ttk.Checkbutton(farm, text="Track fleeing mobs: bounded turns and LoS waits (never chase)",
+                        variable=self.stationary_tracking, command=self.store_flags).pack(anchor="w", pady=3)
+        source_row = ttk.Frame(setup); source_row.pack(fill="x", pady=(8, 4))
         ttk.Label(source_row, text="Telemetry source:").pack(side="left", padx=(0, 8))
         source = ttk.Combobox(source_row, textvariable=self.telemetry_source,
                               values=["manual", "addon"], state="readonly", width=12)
         source.pack(side="left")
         source.bind("<<ComboboxSelected>>", lambda _: self.store_flags())
         ttk.Label(source_row, text="addon = fixed screen telemetry; keep game visible").pack(side="left", padx=(10, 0))
-        input_row=ttk.Frame(frame); input_row.pack(fill="x", pady=(4, 6))
+        input_row=ttk.Frame(farm); input_row.pack(fill="x", pady=(4, 6))
         ttk.Label(input_row, text="Input method:").pack(side="left",padx=(0,8))
         input_combo = ttk.Combobox(input_row,textvariable=self.input_mode,
                                    values=["foreground", "background"],state="readonly",width=16)
         input_combo.pack(side="left")
         input_combo.bind("<<ComboboxSelected>>",lambda _:self.store_flags())
-        ttk.Label(input_row,text="background = experimental PostMessage to visible WoW; no focus stealing").pack(side="left",padx=10)
-        ttk.Button(input_row,text="Test background Tab (5s)",command=self.test_background_tab).pack(side="right",padx=5)
-        row2=ttk.Frame(frame);row2.pack(fill="x",pady=8)
+        ttk.Label(input_row,text="background = experimental; WoW must stay visible").pack(side="left",padx=10)
+        ttk.Button(setup,text="Test background Tab (5s)",command=self.test_background_tab).pack(anchor="w",pady=(3,7))
+        row2=ttk.Frame(setup);row2.pack(fill="x",pady=8)
         ttk.Label(row2,text="Allowed game .exe names:").pack(side="left")
         ttk.Entry(row2,textvariable=self.processes,width=65).pack(side="left",padx=7,fill="x",expand=True)
         ttk.Button(row2,text="Save",command=self.store_flags).pack(side="left")
-        ttk.Label(frame,textvariable=self.calibration_text,wraplength=770).pack(anchor="w",pady=5)
+        ttk.Label(setup,textvariable=self.calibration_text,wraplength=850).pack(anchor="w",pady=5)
         ttk.Separator(frame).pack(fill="x",pady=8)
         ttk.Label(frame,text="Activity log",font=("Segoe UI",10,"bold")).pack(anchor="w")
-        self.log_area=tk.Text(frame,height=15,width=100,state="disabled",font=("Consolas",9))
+        self.log_area=tk.Text(frame,height=10,width=100,state="disabled",font=("Consolas",9))
         self.log_area.pack(fill="both",expand=True)
-        self.log("Starts in DRY RUN mode: displays intended actions but never sends keys.")
-        self.log("For addon telemetry, copy addons/PriestBridge to the game's Interface/AddOns folder, /reload, and select 'addon'.")
-        self.log("Use F6 while WoW is visible to verify spell success, target and aura signals before running.")
-        self.log("Set your spell/action bindings with Configure spell keys (default: 2=Heal, 3=Pain, 7=Wand, 8=Mind Blast).")
-        self.log("Updates keep config.json and .venv; use Update from ZIP after the first permanent install.")
-        self.log("Background input is experimental. Use Test background Tab while a browser is focused; queued ≠ acted on.")
-        self.log("Learning Mode records game-only screenshots while WoW has focus and telemetry decisions; no browser captures.")
-        self.log("Demonstration: pause bot, record all game-focused keys/mouse; chat guarded, manual privacy pause for text boxes.")
-        self.log("Learning models are advisory only. No trained model controls movement or spells in this release.")
-        self.log("v0.23: Training examples now include target selection, spell events and looting evidence (new PriestBridge addon required).")
-        self.log("PyTorch is optional for the CNN. See README for installing it in your permanent .venv.")
+        self.log("DRY RUN starts ON; no keys are sent until you explicitly enable real input.")
+        self.log("Farm: rotation, spell keys, stationary tracking. Record & Review: demonstrations and learning.")
+        self.log("Setup & Tools: addon installation, calibration, maintenance, advanced movement.")
+        self.log("F6 verifies PriestBridge. Export diagnostic ZIP to share test results in PriestBot Chat 2.")
+        self.log("Healing: casted Heal ≤60% (pushback-protected); optional Renew <80% between pulls.")
+        self.log("Optional Fortitude and Inner Fire refresh between pulls; verify their spell key bindings first.")
+        self.log("Stationary target tracking is opt-in. No blind pursuit of fleeing mobs.")
+        self.log("Learning models remain advisory-only; no model controls game inputs.")
+
+    @staticmethod
+    def _command_menu(parent, label, actions):
+        """Keep infrequent tools accessible without cluttering the main view."""
+        button = ttk.Menubutton(parent, text=label)
+        menu = tk.Menu(button, tearoff=False)
+        for title, callback in actions:
+            menu.add_command(label=title, command=callback)
+        button.configure(menu=menu)
+        return button
 
     def _is_permanent_install(self):
         from .install_core import installed_dir, SETTINGS_FILENAME
@@ -334,7 +363,7 @@ class App:
             return
         window = tk.Toplevel(self.root)
         window.title("Spell and action key bindings")
-        window.geometry("530x565")
+        window.geometry("530x620")
         window.transient(self.root)
         window.grab_set()
         outer = ttk.Frame(window, padding=15)
@@ -350,7 +379,7 @@ class App:
             var = tk.StringVar(value=self.cfg.keys.get(action, ""))
             vars[action] = var
             ttk.Entry(grid, textvariable=var, width=14).grid(row=idx, column=1, sticky="w", padx=(10, 0), pady=4)
-        ttk.Label(outer, text="Tip: assign your heal key to a self-cast macro so it never heals your enemy target.",
+        ttk.Label(outer, text="Tip: bind Heal, Renew and Shield to self-cast macros so defensive spells never target enemies.",
                   wraplength=490).pack(anchor="w", pady=(14, 5))
         bottom = ttk.Frame(outer)
         bottom.pack(fill="x", side="bottom", pady=(10, 0))
@@ -386,8 +415,12 @@ class App:
         self.cfg.use_shield = self.shield.get()
         self.cfg.use_pain = self.pain.get()
         self.cfg.use_heal = self.heal.get()
+        self.cfg.use_renew = self.renew.get()
+        self.cfg.use_fortitude = self.fortitude.get()
+        self.cfg.use_inner_fire = self.inner_fire.get()
         self.cfg.melee_when_oom = self.melee_oom.get()
         self.cfg.enable_movement = self.movement.get()
+        self.cfg.enable_stationary_tracking = self.stationary_tracking.get()
         self.cfg.learning_record_gameplay = self.learn_record.get()
         self.cfg.learning_record_corrections = self.learn_corrections.get()
         self.cfg.learning_record_mouse = self.learn_mouse.get()
@@ -441,6 +474,21 @@ class App:
         else:
             self.log(str(CONFIG_PATH))
         self.log("After editing config.json, restart the app to apply changes.")
+
+    def export_diagnostics(self):
+        """Build report in background; read-only telemetry snapshot if available."""
+        self.log('Generating offline telemetry/decision scenarios and uploadable ZIP...')
+        def worker():
+            try:
+                from .diagnostics import generate_report
+                from zipfile import ZipFile
+                report_path = generate_report(include_live=True, current_config=self.cfg)
+                with ZipFile(report_path) as z:
+                    summary = json.loads(z.read('report.json'))['summary']
+                self.events.put(('diagnostic_done', (str(report_path), summary, None)))
+            except Exception as exc:
+                self.events.put(('diagnostic_done', (None, None, str(exc))))
+        threading.Thread(target=worker, daemon=True).start()
 
     def log(self, text):
         self.log_area.configure(state="normal")
@@ -661,7 +709,7 @@ class App:
             from mss import mss
             from .learning import game_frame
             from .input_control import game_has_focus
-            from .bridge import monitor_bridge, BridgeNotFound
+            from .bridge import monitor_bridge, describe_last_marker, BridgeNotFound
             from .semantic_bridge import monitor_semantics
             with mss() as sct:
                 while not self.demo_stop.is_set():
@@ -958,10 +1006,14 @@ class App:
                      else ", legacy v0.6 addon (no spell signals)")
             if obs.success_seq is not None:
                 extra += (f", Shield={obs.shield_aura}, Pain={obs.pain_aura}, "
+                          f"Fortitude={obs.fortitude_aura}, InnerFire={obs.inner_fire_aura}, "
                           f"last_success={obs.success_spell or 'none'}, success_seq={obs.success_seq}, "
                           f"target_seq={obs.target_seq}")
             else:
                 extra += ", no v0.8 aura/success telemetry"
+            extra += (f", Exists={obs.target_exists}, Dead={obs.target_dead}"
+                      if obs.target_exists is not None else
+                      ", target-state telemetry unavailable")
             result = (f"PriestBridge at ({rd.marker_x}, {rd.marker_y}), "
                       f"scale {rd.scale:.2f}; HP={obs.hp:.0%}, "
                       f"Mana={obs.mana:.0%}, Target={obs.target_hp:.0%}" + extra)
@@ -970,8 +1022,11 @@ class App:
             self.values_text.set(f"HP {obs.hp:.0%}  | Mana {obs.mana:.0%}  | Target {obs.target_hp:.0%}")
             self.aura_text.set(f"Shield: {obs.shield_aura or 'legacy/unknown'}  |  "
                                f"Pain: {obs.pain_aura or 'legacy/unknown'}  |  "
+                               f"Fortitude: {obs.fortitude_aura or 'legacy/unknown'}  |  "
+                               f"Inner Fire: {obs.inner_fire_aura or 'legacy/unknown'}  |  "
                                f"Last cast: {obs.success_spell or 'none'}")
             self.target_text.set(f"Target generation: {obs.target_seq if obs.target_seq is not None else '--'}  |  "
+                                 f"Exists: {obs.target_exists}  |  Dead: {obs.target_dead}  |  "
                                  f"Success sequence: {obs.success_seq if obs.success_seq is not None else '--'}")
         except Exception as exc:
             self.log("Addon telemetry unavailable: " + str(exc))
@@ -1079,6 +1134,8 @@ class App:
                 last_status=""
                 last_error_seq=None
                 last_success_seq=None
+                last_target_state=None
+                last_valid_marker=None
                 guard = TelemetryGuard(self.cfg.telemetry_grace_s,
                                        self.cfg.telemetry_recovery_frames)
                 while not self.stop_flag.is_set():
@@ -1104,6 +1161,11 @@ class App:
                                 self.events.put(("status", "PAUSED: verifying lost addon telemetry; no keys sent"))
                                 self.events.put(("log", "Telemetry lost: " + str(exc) +
                                                  "; all inputs paused while checking"))
+                                if last_valid_marker is not None:
+                                    try:
+                                        self.events.put(("log", describe_last_marker(sct, *last_valid_marker)))
+                                    except Exception:
+                                        self.events.put(("log", "Marker diagnostic sample unavailable"))
                             if check.state == 'stop':
                                 self.events.put(("status", "STOPPED: addon telemetry did not recover"))
                                 self.events.put(("log", f"STOPPED: addon telemetry invalid for "
@@ -1129,6 +1191,7 @@ class App:
                                              f"({self.cfg.telemetry_recovery_frames} clean frames); resuming"))
                             self.events.put(("status", "Telemetry restored; resuming"))
                         obs = reading.observation
+                        last_valid_marker = (reading.marker_x, reading.marker_y, reading.scale)
                     else:
                         obs=monitor_bars(sct,self.cfg)
                     now=time.monotonic()
@@ -1144,14 +1207,23 @@ class App:
                         elif obs.success_seq != last_success_seq:
                             last_success_seq=obs.success_seq
                             self.events.put(("log", f"Confirmed cast event: {obs.success_spell or 'other'} (seq {obs.success_seq})"))
+                    state = (obs.target_exists, obs.target_dead)
+                    if state != last_target_state:
+                        if obs.target_exists is not None or obs.target_dead is not None:
+                            self.events.put(("log",
+                                f"Target state: exists={obs.target_exists}, dead={obs.target_dead}, "
+                                f"optical_hp={obs.target_hp:.3%}"))
+                        last_target_state = state
                     if now-last_metrics > .45:
                         extras = (f"  |  Casting {'yes' if obs.casting else 'no'}"
                                   if obs.casting is not None else "")
                         self.events.put(("metrics",f"HP {obs.hp:.0%}  |  Mana {obs.mana:.0%}  |  Target {obs.target_hp:.0%}" + extras))
                         self.events.put(("aura", (obs.shield_aura or 'legacy/unknown',
                                                   obs.pain_aura or 'legacy/unknown',
+                                                  obs.fortitude_aura or 'legacy/unknown',
+                                                  obs.inner_fire_aura or 'legacy/unknown',
                                                   obs.success_spell or 'none')))
-                        self.events.put(("target",(obs.target_seq,obs.success_seq)))
+                        self.events.put(("target",(obs.target_seq,obs.success_seq,obs.target_exists,obs.target_dead)))
                         last_metrics=now
                     result=engine.update(obs,now)
                     if rec is not None:
@@ -1236,13 +1308,27 @@ class App:
                 elif kind=="status":self.state_text.set(value)
                 elif kind=="metrics":self.values_text.set(value)
                 elif kind=="aura":
-                    shield,pain,success=value
-                    self.aura_text.set(f"Shield: {shield}  |  Pain: {pain}  |  Last confirmed cast: {success}")
+                    shield,pain,fortitude,inner_fire,success=value
+                    self.aura_text.set(f"Shield: {shield}  |  Pain: {pain}  |  Fortitude: {fortitude}  |  "
+                                       f"Inner Fire: {inner_fire}  |  Last confirmed cast: {success}")
                 elif kind=="target":
-                    target,success=value
+                    target,success,exists,dead=value
                     self.target_text.set(f"Target generation: {target if target is not None else '--'}  |  "
+                                         f"Exists: {exists}  |  Dead: {dead}  |  "
                                          f"Success sequence: {success if success is not None else '--'}")
                 elif kind=="decision": self.decision_text.set("Decision: "+value)
+                elif kind=="diagnostic_done":
+                    path, summary, error = value
+                    if error:
+                        self.log('Diagnostic export failed: ' + error)
+                        messagebox.showerror('Diagnostics failed', error, parent=self.root)
+                    else:
+                        self.log(f"Diagnostics: {summary['passed']}/{summary['total']} passed — {path}")
+                        messagebox.showinfo('Upload this report to ChatGPT',
+                            f"Offline checks: {summary['passed']}/{summary['total']} passed.\n\n"
+                            f"Upload this ZIP into PriestBot Chat 2:\n{path}\n\n"
+                            'The live telemetry snapshot may say unavailable if WoW is not visible.',
+                            parent=self.root)
                 elif kind=="calibrate":self.capture()
                 elif kind=="verify_addon":self.verify_addon()
                 elif kind=="toggle":self.toggle()

@@ -21,14 +21,23 @@ class Config:
     player_health: Rect | None = None
     player_mana: Rect | None = None
     target_health: Rect | None = None
-    # Bind in game: 1 shield, 2 heal, 3 Pain, 4 Smite, 5 drink, 6 melee, 7 wand, 8 Mind Blast.
+    # Bind in game: 1 shield, 2 heal, 3 Pain, 4 Smite, 5 drink, 6 melee,
+    # 7 wand, 8 Mind Blast, 9 Renew. The three optional buffs require verified slots.
     keys: dict[str, str] = field(default_factory=lambda: {
         "shield": "1", "heal": "2", "pain": "3", "smite": "4",
-        "drink": "5", "melee": "6", "wand": "7", "mind_blast": "8",
+        "drink": "5", "melee": "6", "wand": "7", "mind_blast": "8", "renew": "9",
         "next_target": "tab", "clear_target": "esc",
-        "move_forward": "w", "turn_right": "right"})
+        "move_forward": "w", "turn_right": "right",
+        "fortitude": "shift+1", "inner_fire": "shift+2"})
     # v0.16: opt-in, bounded motor movement (does not know enemy bearing).
     enable_movement: bool = False
+    # Attended stationary farming: turn in place on confirmed fleeing-mob
+    # facing errors and wait briefly on LoS. Never pursue an LoS target.
+    enable_stationary_tracking: bool = False  # explicitly opt in after dry-run
+    flee_target_hp_below: float = 0.40
+    los_wait_s: float = 8.0
+    los_retry_s: float = 2.0
+    los_max_retries: int = 3
     approach_pulse_s: float = 0.45   # hold W for one short pulse
     approach_max_pulses: int = 6     # max ~2.7s of forward motion per target
     turn_pulse_s: float = 0.22       # hold turn-right for one short pulse
@@ -40,6 +49,9 @@ class Config:
     use_shield: bool = False  # train at level 6
     use_pain: bool = True
     use_heal: bool = True
+    use_renew: bool = False  # opt-in: verify self-cast action-bar key first
+    use_fortitude: bool = False  # opt-in: maintain self buff between pulls only
+    use_inner_fire: bool = False  # opt-in: maintain self buff between pulls only
     melee_when_oom: bool = True
     mind_blast_mana_min: float = 0.20  # skip MB opener if mana is too low
     mind_blast_cooldown_s: float = 8.0  # adjustable for Improved Mind Blast talent
@@ -49,10 +61,19 @@ class Config:
     smite_mana_min: float = 0.30  # don't spam Smite with almost no mana
     smite_interval_s: float = 2.7  # fallback if no successful-cast event is available
     smite_post_success_s: float = 0.20  # small margin after confirmed cast completion
-    heal_below: float = 0.45
+    heal_below: float = 0.60  # cast Heal/Lesser Heal only at or below 60% HP
+    heal_cast_fallback_s: float = 6.5  # allow for cast pushback if casting telemetry goes stale
+    fortitude_duration_s: float = 1800.0  # 30min estimate if aura API is restricted
+    inner_fire_duration_s: float = 600.0  # conservative fallback; actual buff may lose charges sooner
+    self_buff_retry_s: float = 4.0  # if missing, avoid repeated presses on failures/GCD
+    self_buff_mana_min: float = 0.50  # retain reserve for emergency healing
+    renew_below: float = 0.80  # between pulls only; never at 90-100% HP
+    renew_mana_min: float = 0.35
+    renew_interval_s: float = 15.0  # conservative HoT refresh/attempt spacing
     danger_below: float = 0.18
     heal_mana_min: float = 0.16
     shield_mana_min: float = 0.25
+    prepull_shield_mana_min: float = 0.50  # reserve mana for an emergency casted heal
     dot_mana_min: float = 0.34
     drink_below: float = 0.28
     resume_mana: float = 0.77
@@ -73,7 +94,11 @@ class Config:
     # v0.13: press Shoot ONCE, after Pain's global cooldown; no blind second
     # input. Name retained so existing config.json upgrades preserve tuning.
     pain_to_wand_delay_s: float = 0.0
-    wand_gcd_retry_s: float = 1.6
+    # Classic Priest global cooldown. A resisted Pain can be retried as soon as
+    # this expires, with no additional arbitrary action delay.
+    wand_gcd_retry_s: float = 1.5
+    pain_max_resist_retries: int = 2  # per target; never loop on immune mobs
+    pain_resist_window_s: float = 1.25  # match a fresh miss to the cast only
     # Between-mob healing gets a short retry guard rather than spamming the
     # heal key every generic action interval while a cast is failing.
     between_heal_retry_s: float = 4.0
@@ -103,6 +128,17 @@ class Config:
     @classmethod
     def from_dict(cls, data: dict) -> "Config":
         copy = dict(data)
+        # v0.24.1: installed config.json preserves the old default across ZIP
+        # upgrades. Migrate that default to the requested 60% while respecting
+        # explicitly customized thresholds other than 45%.
+        if copy.get('heal_below') == 0.45:
+            copy['heal_below'] = 0.60
+        if copy.get('wand_gcd_retry_s') == 1.6:
+            # Prior versions used an extra 0.1s cushion. Use one actual GCD.
+            copy['wand_gcd_retry_s'] = 1.5
+        if copy.get('heal_cast_fallback_s') == 3.2:
+            # Migrate the earlier default; do not rewrite user-customized waits.
+            copy['heal_cast_fallback_s'] = 6.5
         for key in ("player_health", "player_mana", "target_health"):
             if isinstance(copy.get(key), dict):
                 copy[key] = Rect(**copy[key])
@@ -118,6 +154,27 @@ class Config:
                     k for k in ("8", "9", "0", "q", "e", "r", "t", "y", "u", "b", "v", "f10", "f11", "f12")
                     if k not in occupied
                 )
+            # Add Renew without changing any of the user's existing bindings.
+            # Keep it opt-in: an unverified action-bar slot must not be pressed.
+            if "renew" not in original:
+                occupied = {str(v).strip().lower() for action, v in copy["keys"].items()
+                            if action != "renew"}
+                choice = next((k for k in ("9", "0", "r", "t", "y", "u", "b", "v", "f10", "f11", "f12",
+                                          "shift+9", "ctrl+9", "shift+r") if k not in occupied), None)
+                if choice is None:
+                    raise ValueError('No unused key for Renew; configure one before enabling it')
+                copy["keys"]["renew"] = choice
+            # Buff upkeep is off by default. Reserve non-colliding keys without
+            # altering the user's current action-bar layout.
+            for kind, choices in (("fortitude", ("shift+1", "shift+3", "ctrl+1", "f10", "shift+f1")),
+                                  ("inner_fire", ("shift+2", "shift+4", "ctrl+2", "f11", "shift+f2"))):
+                if kind not in original:
+                    occupied = {str(v).strip().lower() for action, v in copy["keys"].items()
+                                if action != kind}
+                    choice = next((v for v in choices if v not in occupied), None)
+                    if choice is None:
+                        raise ValueError(f'No unused key for {kind}; configure one before enabling it')
+                    copy["keys"][kind] = choice
             # New movement keys must not silently collide with an existing
             # user's customized spell bindings. They are not used unless the
             # user explicitly opts into movement.

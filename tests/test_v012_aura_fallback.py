@@ -38,10 +38,11 @@ def test_target_change_discards_old_pain_estimate():
     assert e.update(obs(seq=1,tseq=1),3).action == 'pain'
 
 
-def test_lua_does_not_claim_nil_is_absent():
+def test_lua_only_claims_nil_absent_out_of_combat_for_self_buffs():
     lua = (Path(__file__).resolve().parents[1]/'addons'/'PriestBridge'/'PriestBridge.lua').read_text()
     assert "if name == nil then return 'unknown' end" in lua
-    assert "if name == nil then return 'absent' end" not in lua
+    assert "if InCombatLockdown and InCombatLockdown() then return 'unknown' end" in lua
+    assert "if name == nil then return 'absent' end" in lua
 
 
 def test_new_install_defaults_to_addon_without_overriding_saved_manual():

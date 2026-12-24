@@ -9,6 +9,9 @@ import re
 ACTION_LABELS = {
     "shield": "Power Word: Shield",
     "heal": "Heal / Lesser Heal",
+    "renew": "Renew (self-cast HoT)",
+    "fortitude": "Power Word: Fortitude (self-buff)",
+    "inner_fire": "Inner Fire (self-buff)",
     "pain": "Shadow Word: Pain",
     "smite": "Smite",
     "mind_blast": "Mind Blast (opener)",

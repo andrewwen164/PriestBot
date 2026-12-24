@@ -23,6 +23,7 @@ class BridgeReading:
     marker_x: int
     marker_y: int
     scale: float
+    layout: str = 'normal'
 
 
 def _marker_pixel(rgb, x, y, color):
@@ -108,12 +109,13 @@ def _find_marker(rgb: np.ndarray):
     raise BridgeNotFound('Found colored pixels but no valid PriestBridge marker.')
 
 
-def _fraction(rgb: np.ndarray, x: int, top: int, scale: float, bar_y: int, kind: str):
+def _fraction(rgb: np.ndarray, x: int, top: int, scale: float, bar_y: int, kind: str,
+              compact: bool = False):
     width = round(160 * scale)
-    y = top + round((bar_y + 4) * scale)
+    y = top + round((bar_y + (1 if compact else 4)) * scale)
     # Check two internal rows. Using the fill interior avoids top/bottom anti-aliasing.
     samples = []
-    for dy in (0, max(1, round(3 * scale))):
+    for dy in (0, max(1, round((1 if compact else 3) * scale))):
         yy = y + dy
         if x < 0 or yy < 0 or yy >= rgb.shape[0] or x + width > rgb.shape[1]:
             raise BridgeNotFound('PriestBridge panel is partly off-screen.')
@@ -165,6 +167,8 @@ def _status(rgb: np.ndarray, x: int, y: int, scale: float):
         err='facing'
     elif r > 175 and g < 70 and b < 70:
         err='failed'
+    elif r > 200 and g > 200 and b < 65:
+        err='pain_resist'
     elif 50 <= r <= 120 and 50 <= g <= 120 and 50 <= b <= 120:
         err=None
     else:
@@ -181,11 +185,11 @@ def _status(rgb: np.ndarray, x: int, y: int, scale: float):
 
 
 
-def _v08(rgb: np.ndarray, x: int, y: int, scale: float):
-    """Read appended v0.8 aura/success strip. Old addons return None fields."""
+def _v08(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int = 84):
+    """Read v0.8 aura/success strip and optional v0.25.4 self-buff sidecar."""
     def sample(px, size=8):
         sx = x + round((px + size/2) * scale)
-        sy = y + round((84 + 4) * scale)
+        sy = y + round((row_y + 4) * scale)
         if sx < 0 or sy < 0 or sy >= rgb.shape[0] or sx >= rgb.shape[1]:
             raise BridgeNotFound('PriestBridge v0.8 row clipped by screen')
         return tuple(int(v) for v in rgb[sy, sx, :3])
@@ -194,7 +198,7 @@ def _v08(rgb: np.ndarray, x: int, y: int, scale: float):
     # A random pixel outside their panel must not accidentally enable v0.8.
     r,g,b = sample(0,8)
     if not (r < 65 and 135 <= g <= 215 and 135 <= b <= 215):
-        return None,None,None,None,None
+        return None,None,None,None,None,None,None
 
     def aura(px):
         r,g,b = sample(px,10)
@@ -216,6 +220,9 @@ def _v08(rgb: np.ndarray, x: int, y: int, scale: float):
     elif r >= 195 and b >= 195 and g >= 195: last='smite'
     elif r >= 195 and 90 <= g <= 165 and b < 75: last='mind_blast'
     elif g >= 195 and b >= 195 and r < 75: last='heal'
+    elif r < 75 and 95 <= g <= 160 and b >= 195: last='renew'
+    elif r < 75 and 170 <= g <= 235 and 45 <= b <= 110: last='fortitude'
+    elif 95 <= r <= 155 and 95 <= g <= 155 and b >= 195: last='inner_fire'
     elif 40 <= r <= 120 and 40 <= g <= 120 and 40 <= b <= 120: last=None
     else: raise BridgeNotFound('Unrecognized success spell indicator')
 
@@ -229,7 +236,7 @@ def _v08(rgb: np.ndarray, x: int, y: int, scale: float):
         value = 0
         for i, px in enumerate(xs):
             sx = x + round((px + 4) * scale)
-            sy = y + round(88 * scale)
+            sy = y + round((row_y + 4) * scale)
             radius = max(1, min(3, round(1.5 * scale)))
             if (sx - radius < 0 or sy - radius < 0 or
                     sx + radius >= rgb.shape[1] or sy + radius >= rgb.shape[0]):
@@ -247,20 +254,74 @@ def _v08(rgb: np.ndarray, x: int, y: int, scale: float):
                     'Check that the entire PriestBridge panel is unobstructed.'
                 )
         return value
-    return shield,pain,last,bits((64,76,88,100), 'success'),bits((112,124,136,148), 'target')
+    success_seq = bits((64,76,88,100), 'success')
+    target_seq = bits((112,124,136,148), 'target')
+    # This marker is absent on older installed addon builds. Do not interpret
+    # arbitrary pixels behind the old 160-wide panel as missing buffs.
+    r,g,b = sample(160,8)
+    has_buff_sidecar = (20 <= r <= 85 and 120 <= g <= 190 and 185 <= b <= 255)
+    fortitude = aura(176) if has_buff_sidecar else None
+    inner_fire = aura(192) if has_buff_sidecar else None
+    return shield,pain,last,success_seq,target_seq,fortitude,inner_fire
+
+def _target_state(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int):
+    """Optional additive v0.26 target existence/death flags.
+
+    Version marker gates interpretation of pixels (old addons report None).
+    Unknown secret/unavailable flags remain None, never False.
+    """
+    def sample(px):
+        sx = x + round((px + 4) * scale)
+        sy = y + round((row_y + 4) * scale)
+        if sx < 0 or sy < 0 or sx >= rgb.shape[1] or sy >= rgb.shape[0]:
+            return None  # marker absent in earlier/smaller legacy panels
+        return tuple(int(v) for v in rgb[sy, sx, :3])
+    marker = sample(212)
+    if marker is None:
+        return None, None
+    r, g, b = marker
+    if not (r < 65 and 120 <= g <= 210 and b >= 205):
+        return None, None
+    def flag(px):
+        value = sample(px)
+        if value is None:
+            raise BridgeNotFound('PriestBridge target-state flags clipped')
+        r, g, b = value
+        if g >= 190 and r < 75 and b < 75:
+            return True
+        if r >= 190 and g < 75 and b < 75:
+            return False
+        if 40 <= r <= 120 and 40 <= g <= 120 and 40 <= b <= 120:
+            return None
+        raise BridgeNotFound('Unrecognized PriestBridge target-state color')
+    exists, dead = flag(224), flag(236)
+    if exists is not True and dead is not None:
+        raise BridgeNotFound('Contradictory PriestBridge target-state flags')
+    return exists, dead
+
 
 def decode_bridge(rgb: np.ndarray) -> BridgeReading:
     if rgb.ndim != 3 or rgb.shape[2] < 3:
         raise ValueError('RGB image expected')
     x, y, scale = _find_marker(rgb)
-    hp = _fraction(rgb, x, y, scale, 20, 'health')
-    mana = _fraction(rgb, x, y, scale, 40, 'mana')
-    target_hp = _fraction(rgb, x, y, scale, 60, 'target')
+    # A unique compact-only marker guards against silently interpreting an
+    # incomplete/new layout as the normal protocol.
+    sx, sy = x + round(160 * scale), y + round(4 * scale)
+    compact = (0 <= sx < rgb.shape[1] and 0 <= sy < rgb.shape[0]
+               and 15 <= int(rgb[sy, sx, 0]) <= 70
+               and 185 <= int(rgb[sy, sx, 1]) <= 255
+               and 65 <= int(rgb[sy, sx, 2]) <= 145)
+    ys = (14, 21, 28) if compact else (20, 40, 60)
+    hp = _fraction(rgb, x, y, scale, ys[0], 'health', compact)
+    mana = _fraction(rgb, x, y, scale, ys[1], 'mana', compact)
+    target_hp = _fraction(rgb, x, y, scale, ys[2], 'target', compact)
     casting, err, seq = _status(rgb, x, y, scale)
-    shield,pain,success,success_seq,target_seq = _v08(rgb,x,y,scale)
+    shield,pain,success,success_seq,target_seq,fortitude,inner_fire = _v08(rgb,x,y,scale,37 if compact else 84)
+    exists, dead = _target_state(rgb, x, y, scale, 37 if compact else 84)
     obs = Observation(hp, mana, target_hp, casting, err, seq,
-                      shield, pain, success, success_seq, target_seq)
-    return BridgeReading(obs, x, y, scale)
+                      shield, pain, success, success_seq, target_seq,
+                      fortitude, inner_fire, exists, dead)
+    return BridgeReading(obs, x, y, scale, 'compact' if compact else 'normal')
 
 
 def monitor_bridge(sct) -> BridgeReading:
@@ -270,4 +331,23 @@ def monitor_bridge(sct) -> BridgeReading:
     reading = decode_bridge(arr)
     return BridgeReading(reading.observation,
                          reading.marker_x + desktop['left'],
-                         reading.marker_y + desktop['top'], reading.scale)
+                         reading.marker_y + desktop['top'], reading.scale,
+                         reading.layout)
+
+
+def describe_last_marker(sct, x: int, y: int, scale: float) -> str:
+    """On a fault, sample only prior sentinel pixels, never save a screenshot.
+
+    Pure diagnostic evidence: the old marker may have moved, become obscured,
+    or failed to render. This does NOT weaken the normal fail-closed decoder.
+    """
+    width = max(1, round(45 * scale))
+    height = max(1, round(11 * scale))
+    shot = np.asarray(sct.grab({'left': x, 'top': y, 'width': width, 'height': height}))
+    cy = min(height - 1, round(6 * scale))
+    samples = []
+    for label, center in (('M', 6), ('C', 22), ('Y', 38)):
+        cx = min(width - 1, round(center * scale))
+        b, g, r = (int(v) for v in shot[cy, cx, :3])
+        samples.append(f'{label}=({r},{g},{b})')
+    return 'Last-known marker samples ' + ' '.join(samples)

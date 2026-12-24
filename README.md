@@ -1,4 +1,316 @@
-# PriestBot v0.23.3 — Windows Desktop Icon Cache Fix
+# PriestBot v0.26.0 — precise target existence/death detection
+
+- **Fixed:** A living mob at 5%, 1%, or even a visually rounded 0% HP is not treated as dead. Any positive fraction remains a valid combat target; when accessible, independent `UnitExists("target")` and `UnitIsDeadOrGhost("target")` signals decide target loss/death.
+- PriestBridge sends two tri-state target flags (true / false / unreadable) through new optical pixels at x224 and x236, version-gated at x212. Both normal and compact layouts support them, without touching the v0.25.4 Fortitude/Inner Fire pixels.
+- Restricted/secret WoW values become **unknown**, not false. If a fighting target suddenly reads 0% and death is unavailable, PriestBot waits briefly and stops instead of blind Tab targeting. If a known-living low-HP target makes no progress, it stops instead of abandoning the mob.
+- F6 Verify Addon and live target-state logs now show `Exists` and `Dead`. `/pb targetstate` prints their readable state in game.
+- **Preserved:** v0.25.4 Heal pushback timing, Fortitude and Inner Fire, existing keybinds, movement and recording systems.
+
+**Install:** PriestBot → Setup & Tools → Update from ZIP; choose this `PriestBot-v0.26.0.zip` (do not extract). Allow the addon installation; in WoW type `/reload`. Select compact telemetry as before (`/pb compact` or `/pb bottom`). Pause PriestBot and press F6 with an alive target, then a corpse selected; expect Exists=True/Dead=False and Exists=True/Dead=True respectively when Forever permits these APIs. Test DRY RUN before LIVE INPUT. If flags show `None`/`unknown`, the client has restricted them; bot will fail closed on ambiguous optical zero instead of claiming a kill.
+
+**Validation:** Offline Python regression and Lua frame mock tests. Actual WoW Forever client behavior must be confirmed with F6 and short supervised fights. Do not let this bot farm unattended.
+
+---
+
+# PriestBot v0.25.4 — Heal Pushback and Priest Self-Buffs
+
+The live session showed a repeat Heal press about three seconds after a
+potentially pushed-back cast, followed by optical marker loss. Those are two
+distinct conditions: cast knockback can delay a heal, but it does not explain
+why the screenshot reader cannot find the colored PriestBridge marker.
+
+- **Heal watchdog:** fallback wait is now 6.5 seconds (migrated from the prior
+  3.2s default), and an actual `UNIT_SPELLCAST_SUCCEEDED` Heal event releases
+  it early. A stale `casting=false` signal cannot trigger an early second
+  Heal press. `UNIT_SPELLCAST_DELAYED` keeps the addon casting signal active.
+  The watchdog does not override `casting=true` even after 6.5 seconds.
+- **Fortitude + Inner Fire:** optional Farm-tab switches maintain these self
+  buffs *between pulls*, never in the middle of a fight. Power Word: Fortitude
+  and Inner Fire use **separate, editable action keys** (defaults `Shift+1`
+  and `Shift+2`). Both options default **OFF** until these keys are placed and
+  verified in your WoW action bar. Buffing waits for sufficient mana to keep
+  an emergency-healing reserve.
+- **Better telemetry:** new optional pixels after the old row report each buff
+  as `present`, `absent`, `estimated`, or `unknown`, with a version marker so
+  old addons are not misread. Outside combat, a readable missing self-buff is
+  refreshed on the next preparation window; in combat, restricted aura data
+  stays `unknown` or a cast-based estimate. **Inner Fire charge depletion** is
+  detected after combat when the buff is genuinely absent. Buff timers are
+  estimates when Forever hides its aura APIs.
+- **Renew success distinguished from Heal:** the addon now reports `renew`
+  rather than `heal` for the instant HoT, so Renew cannot accidentally release
+  the cast-time Heal watchdog.
+- **Safety unchanged:** the scanner pauses on the very first missing/invalid
+  telemetry frame and stops if it cannot recover within the configured grace
+  window. At the first lost frame it logs the RGB colors at the last known
+  three marker positions (without saving a screenshot). That may help identify
+  a covered/moved marker on the next test. This release does not claim to fix
+  the separate marker obstruction.
+
+**Upgrade and test:** In the desktop app select **Setup & Tools → Update from
+ZIP**, choose the v0.25.4 ZIP, and repair PriestBridge if prompted. In WoW
+run `/reload`, `/pb bottom`, then `/pb auras`. Configure your self-cast Fortitude
+and Inner Fire action slots under **Farm → Spell key bindings**, enable their
+two checkboxes, and start with real key presses **OFF**. Press F6 to verify the
+new Fortitude/Inner Fire readings. Test a knocked-back heal and missing buffs
+with the simulation before a watched live session. The telemetry marker must
+remain visible throughout; if it fails, export diagnostic ZIP and share the
+relevant gameplay screenshot separately.
+
+**Offline status:** deterministic unit/optical checks, mocked addon checks,
+and the diagnostic report are run without game inputs. Live Forever behavior
+and the source of marker obstruction still need your test.
+
+---
+
+## Previous release notes
+
+# PriestBot v0.25.3 — Shadow Word: Pain Miss/Resist Retry
+
+When PriestBridge observes a `UNIT_COMBAT` **Shadow-school MISS or RESIST**
+on the current target within one second of a confirmed Pain cast, it now
+signals `pain_resist` through the existing optical error pixel. The desktop
+engine invalidates the attempted DoT estimate and can cast Pain again as soon
+as the **1.5-second Priest global cooldown** finishes (at the next scan tick),
+provided mana and other safety gates permit. The previous 1.6-second wand
+start cushion also defaults to 1.5 seconds and the old default migrates;
+explicit custom settings are preserved.
+
+- Up to **two additional Pain casts per target** after detected misses/resists;
+  then continue wanding rather than loop indefinitely on an immune mob.
+- A real, readable `present` aura overrides a suspected resist. A mere
+  successful-cast event or `estimated` aura does *not* prove the DoT landed.
+- Old error counters, other magic schools, unrelated/late misses, and target
+  changes cannot trigger a retry. Survival/healing still takes precedence.
+- Forever does **not expose the unrestricted combat log to addons**. The
+  `UNIT_COMBAT` signal exposes school and victim, **not the caster/spell ID**;
+  this is a narrow, best-effort correlation for an attended, mostly solo farmer,
+  not infallible spell attribution. Client event availability must be tested
+  live. If the resist signal is unavailable, the existing timed aura fallback
+  remains (it cannot independently prove an instant resisted application).
+- `/pb test resist` generates a synthetic yellow resist signal for a **dry-run
+  decoder check only**. Do not use the test command during live-input farming.
+
+**Upgrade:** Desktop **Setup & Tools → Update from ZIP** and install/repair
+the updated PriestBridge addon. In WoW run `/reload` and `/pb bottom`.
+Start with real game inputs **OFF**; verify `/pb test resist` appears as
+`pain_resist` before a short, watched live test against an ordinary mob. Keep
+experimental movement OFF for stationary farming. If the game visibly resists
+Pain but no `pain_resist` event appears, collect the logs for a follow-up
+visual corroboration approach.
+
+**Offline status:** Python and mocked Lua tests verify timing, stale events,
+false-color safety, target changes, and retry limit. Live Forever attribution
+and actual 1.5s GCD performance remain unverified. The scanner and Windows
+scheduler may issue the next action one scan later than the mathematical GCD
+boundary; no extra intentional delay is added.
+
+---
+
+## Previous release notes
+
+# PriestBot v0.25.2 — Compact Telemetry at Bottom-Right
+
+The compact PriestBridge strip now defaults to the **bottom-right corner**,
+keeping raid buffs and other upper-right HUD elements visible. The optical
+packet structure and 350 × 48 UI-unit dimensions are unchanged; no new
+screen-coordinate calibration is needed.
+
+- `/pb compact`: enable the compact strip, now bottom-right by default.
+- `/pb bottom`: force compact mode at bottom-right (12 UI units inward).
+- `/pb top`: move compact mode to the old top-right position.
+- `/pb normal`: restore the legacy full-size upper-left panel.
+
+The selected compact corner is saved across reloads. Existing installations
+with the old `compact=true` setting but no recorded corner automatically move
+to bottom-right when the updated addon loads. Explicit top-right preferences
+are preserved. The compact pixels must still remain visible and unobstructed
+for read-only screenshot decoding; do not hide or alpha-fade them.
+
+**Upgrade:** PriestBot → **Setup & Tools** → **Update from ZIP** → v0.25.2.
+If the addon repair did not finish automatically, click **Install / repair
+PriestBridge**. In WoW, type `/reload` and `/pb bottom`. Keep real game inputs
+disabled until F6 confirms the bridge and action telemetry. This is an addon
+placement-only change, not a new rotation or model.
+
+**Offline verification:** native Lua mock checks both anchors, settings
+restore, and the normal-mode return path. Synthetic screenshot tests check
+that bottom-right telemetry decoding remains position-independent. Actual
+WoW-client UI scaling and integration still need live validation.
+
+---
+
+## Previous release notes
+
+# PriestBot v0.25.1 — Streamlined Attended Farmer UI
+
+The desktop window is now organized into **Farm**, **Record & Review**, and
+**Setup & Tools** tabs. Core actions remain visible above the tabs at all
+times: **Start/Pause (F8)**, **PANIC STOP (F9)**, **Verify addon (F6)**, and
+**Export diagnostic ZIP**. The real-input checkbox remains prominent and OFF
+each launch. F7 manual calibration is still available from the keyboard.
+
+- **Farm:** main damage mode, spell bindings, Shield/Pain/Heal/Renew, melee,
+  drinking, stationary fleeing-mob tracking, and input method.
+- **Record & Review:** demonstration Start/Stop and input privacy pause.
+  **Review data** combines the farming, action semantics, learning, and vision
+  viewers; **Training tools** combines key configuration, candidate training,
+  temporal vision, and read-only advisory approval. Recording switches remain
+  available as before.
+- **Setup & Tools:** ZIP upgrades, addon repair, source selection, game process
+  list, background-input test, experimental walking, and a **More maintenance**
+  menu for calibration, addon-folder changes, shortcut repair, and config.json.
+- Shorter startup log and smaller window; no existing behavior, user settings,
+  training files, or keybindings were intentionally removed or reset.
+
+**Upgrade:** From the installed PriestBot shortcut, use **Update from ZIP** and
+select the complete v0.25.1 release. The updater retains local state and
+virtual environment. PriestBridge Lua is unchanged from v0.25.0; if that
+version was already installed, no additional `/reload` is needed.
+
+All offline GUI logic, decision, and telemetry tests still require **real
+Windows GUI/live-WoW validation** before relying on unattended actions.
+
+---
+
+## Previous release notes
+
+# PriestBot v0.25.0 — Attended Farmer Diagnostics (Live Validation Pending)
+
+**Purpose:** assisted stationary farming in an open area while the owner
+monitors the game. This is not autonomous navigation or an unattended leveler.
+The v0.24.1 healing rotation and v0.24.0 compact telemetry are included.
+
+## Export a test report to upload into PriestBot Chat 2
+
+1. In the desktop app, select **Export diagnostic report (ZIP to upload into chat)**.
+   The tests don't press keys, move the character, require a GPU, or need a
+   running WoW client. The button also tries **one optional, read-only live
+   optical sample** when PriestBridge is visible; failure to see it is marked
+   `unavailable`, not a failed synthetic test.
+2. Wait for the popup showing the complete ZIP path under
+   `%LOCALAPPDATA%\PriestBot\diagnostic_reports`.
+3. Upload that `.zip` here. It contains **report.md** (human-readable expected
+   vs actual decisions) and **report.json** (all step observations/reasons),
+   a minimal local configuration summary and decoder checks. No screenshot,
+   chat, character name, keyboard log, or computer username is included.
+4. Alternatively run from PowerShell without the GUI:
+
+   ```powershell
+   Push-Location "$env:LOCALAPPDATA\PriestBot"
+   & "$env:LOCALAPPDATA\PriestBot\.venv\Scripts\python.exe" -m priestbot.diagnostics
+   Pop-Location
+   ```
+
+   `--live` optionally requests a read-only visible PriestBridge sample.
+   Diagnostics use installed runtime dependencies only, **not pytest**.
+
+The included scenarios cover the 60% heal, pre-pull Shield/Renew, corrupted
+normal/compact status bars, stale error counters, fleeing facing corrections,
+LoS waiting/timeouts, and stopping on invalid sensor values. All results are
+**synthetic regression evidence only**; real spells and real mob motion must
+still be tested in WoW. The standard developer suite additionally uses pytest.
+
+## Fleeing enemies and line of sight
+
+**Stationary fleeing-mob tracking** is a separate checkbox, **OFF by default**
+until you verify it in dry-run. With addon target-generation and fresh error
+signals, it permits short, bounded **turn-in-place** corrections after a
+facing error if the target is at or below 40% HP. It never guesses a target's
+screen bearing. Turning right repeatedly may be slower than a real tracking
+system but cannot make the bot walk into other mobs.
+
+- On line-of-sight failure, stay planted and retry with a two-second interval.
+  After eight seconds or three failed retries, clear and skip the target.
+  **Never follow** a fleeing enemy around terrain.
+- Turning is limited by the existing `turn_max_pulses` (10 by default), with
+  explicit fresh game errors and delays between turn pulses. No free spinning.
+- For a stationary farmer, leave **Experimental movement OFF**. Even if that
+  box was previously on, stationary tracking takes priority when usable and
+  disables forward movement on error recovery. Neither setting provides a
+  world-space anchor, aggro-risk map, or verified mob-direction detector.
+- When there is no reliable addon signal/target generation, retain legacy
+  skip/stop behavior; do not infer the direction from a stale error tile.
+- The F9 panic stop, rate limits, safety thresholds, and dry-run default remain.
+
+**Suggested live validation:** open field, one fleeing mob, tracking checked
+and real keys unchecked; inspect dry-run intent/reasons, verify `turn_right`
+only on fresh facing errors, and verify no `move_forward` action during LoS.
+Only then consider live-input trials while watching the character.
+
+---
+
+## Previous release notes
+
+# PriestBot v0.24.1 — Priest Healing Rotation (Live Validation Pending)
+
+This release tunes the **existing rule-based rotation** while preserving the
+v0.24.0 compact telemetry mode, learning/data collection, and safety gates.
+
+- **Heal / Lesser Heal:** cast when HP is **at or below 60%**, whether an enemy
+  is selected or the Priest is between pulls. The old between-pull 74% shortcut
+  is removed. Existing `config.json` files using the old default 45% value
+  migrate to 60%; other deliberately tuned thresholds are preserved. A 3.2s
+  fallback protects slow heal casts if the game's casting signal is missing.
+- **Renew:** optional *between-pull-only* healing at **below 80% HP**, no more
+  frequently than every 15 seconds, with at least 35% mana. It is never used
+  at 90–100% HP and never inserted into the combat damage loop. The interval
+  is a conservative time estimate, **not a verified Renew aura detector**.
+- **Power Word: Shield:** if enabled, consider it immediately before the next
+  pull (even at full HP), subject to the existing aura check, confirmed-cast
+  estimate, retry and 15-second Weakened Soul protection. Pre-pull use now
+  requires at least 50% mana to preserve resources for emergency healing.
+- **Priority between pulls:** casted Heal under 60% → mana recovery → Renew if
+  needed and enabled → Shield if needed and enabled → find next target. Buffs
+  are not repeatedly cast during respawn waits or unsuccessful target searches.
+- **New keybinding:** Renew defaults to `9` when available, with safe automatic
+  selection of a free key for older custom configurations. Verify that the
+  action-bar key self-casts before enabling the **Renew between pulls** checkbox.
+  Renew remains OFF by default to avoid sending an unverified input.
+- Casting in progress, F9 panic, foreground/dry-run protections, action-rate
+  limits, and model advisory-only restrictions remain unchanged.
+
+**Upgrade:** Permanent PriestBot desktop shortcut → **Update from ZIP** →
+select the complete v0.24.1 ZIP → restart. Because this also includes the
+v0.24.0 PriestBridge changes, install/repair the addon and `/reload` in-game.
+Test the Heal/Renew/Shield decisions in **dry-run** before enabling real keys.
+Actual WoW-client validation and the v0.23.2 binding test remain outstanding.
+
+---
+
+## Previous release notes
+
+### v0.24.0 — Compact PriestBridge Telemetry
+
+PriestBridge now has an optional **Compact Telemetry Mode**, designed to reduce
+screen obstruction while preserving the native StatusBars required for restricted
+combat health/power values and the existing optical action-semantics packets.
+
+- `/pb compact`: a 350×48 UI-unit strip near the top-right of the game window.
+- `/pb normal` (or `/pb full`): restore the original 270×102 panel in the
+  original top-left position. Both modes keep all previous telemetry fields.
+- Layout preference is saved in the addon's `PriestBridgeSettings` SavedVariables
+  and restored after logging back in or reloading the UI.
+- The Python bridge detects the compact-only marker automatically; there is no
+  manual health-bar coordinate calibration. The old layout remains supported.
+- **Not invisible:** the bars and packet tiles must remain unobscured and
+  rendered on-screen. Hiding them or setting transparency to zero prevents
+  optical decoding. The bars retain full 160-pixel fill resolution.
+- Update from ZIP in the permanent app, install/repair the updated PriestBridge,
+  then `/reload` in WoW. Test `/pb compact` and `/pb normal` with the app in
+  dry-run mode before enabling any gameplay inputs.
+- Synthetic Python and Lua mock tests cover layout and packet decoding; **live
+  WoW-client behavior, UI scaling, and color fidelity have not yet been tested**.
+  The pre-existing action-binding validation from v0.23.2 is still pending.
+
+No combat decision, movement, looting, learning, or model-deployment behavior
+was changed in this version.
+
+---
+
+## Previous release notes
+
+### v0.23.3 — Windows Desktop Icon Cache Fix
 
 - Uses a **new versioned Classic Priest icon filename** (`PriestBot.ClassicPriest.v2.ico`) under `%LOCALAPPDATA%\PriestBot`, avoiding stale Windows Explorer icon caching.
 - Recreates the existing desktop shortcut and requests a shell icon refresh on successful updates or the **Recreate desktop shortcut** button.

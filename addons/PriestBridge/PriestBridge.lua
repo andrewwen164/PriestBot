@@ -1,4 +1,4 @@
--- PriestBridge v0.23.0. Client-side, display-only telemetry for a permitted private client.
+-- PriestBridge v0.26.0. Client-side, display-only telemetry for a permitted private client.
 -- No game-memory access, sockets, arbitrary filesystem access or protected game actions.
 -- Modern combat secrets: never compare/calculate/display text from secret health values.
 -- Health/mana/target bars use the native StatusBar widget, as in v0.6.
@@ -23,6 +23,10 @@ end
 square(0, 12, 1, 0, 1)
 square(16, 12, 0, 1, 1)
 square(32, 12, 1, 1, 0)
+-- Only visible in compact mode. The Python reader uses this sentinel to
+-- select the compact bar/sidecar geometry; old readers safely fail closed.
+local compactMarker = square(156, 8, .15, .9, .4)
+compactMarker:SetShown(false)
 
 local function makeBar(y, r, g, b)
     local bar = CreateFrame('StatusBar', nil, ROOT)
@@ -42,6 +46,7 @@ local hp = makeBar(20, 0, 1, 0)
 local mana = makeBar(40, 0, 0.38, 1)
 local enemy = makeBar(60, 1, 0, 0)
 local errors = 0
+local refreshTargetState
 local function paint(bar, unit, isMana)
     local ok = pcall(function()
         if not UnitExists(unit) then
@@ -70,6 +75,7 @@ local function refresh()
     paint(hp, 'player', false)
     paint(mana, 'player', true)
     paint(enemy, 'target', false)
+    if refreshTargetState then refreshTargetState() end
 end
 
 -- Protocol v0.7, y=0, all squares display-only, event-driven.
@@ -101,15 +107,54 @@ local marker08 = squareOnRow(0,84,8,0,.7,.7)
 local shieldPixel = squareOnRow(16,84,10,.3,.3,.3)
 local painPixel = squareOnRow(32,84,10,.3,.3,.3)
 local successPixel = squareOnRow(48,84,10,.3,.3,.3)
+-- v0.25.4 optional self-buff sidecar, uniquely marked for older reader safety.
+local buffMarker = squareOnRow(160,84,8,.2,.6,.9)
+local fortitudePixel = squareOnRow(176,84,10,.3,.3,.3)
+local innerFirePixel = squareOnRow(192,84,10,.3,.3,.3)
 local successBits, targetBits = {}, {}
 for i=1,4 do
     successBits[i] = squareOnRow(64+(i-1)*12,84,8,.25,.25,.25)
     targetBits[i] = squareOnRow(112+(i-1)*12,84,8,.25,.25,.25)
 end
+-- v0.26 uses unused tail of the v0.8 row (normal y84 / compact y37).
+-- x212=protocol marker, x224=target exists, x236=target dead.
+-- Each flag: green=true, red=false, gray=unknown/secret/unavailable.
+-- The v0.25.4 buff pixels at x160/176/192 remain unchanged.
+local targetStateMarker = squareOnRow(212,84,8,0,.6,1)
+local targetExistsPixel = squareOnRow(224,84,8,.3,.3,.3)
+local targetDeadPixel = squareOnRow(236,84,8,.3,.3,.3)
+local targetExistsState, targetDeadState = 'unknown','unknown'
+local function safeTargetFlag(fn)
+    if type(fn) ~= 'function' then return 'unknown' end
+    local ok, value = pcall(fn, 'target')
+    if not ok then return 'unknown' end
+    if issecretvalue and issecretvalue(value) then return 'unknown' end
+    if canaccessvalue and not canaccessvalue(value) then return 'unknown' end
+    if value == nil then return 'unknown' end
+    return value and 'yes' or 'no'
+end
+local function paintTargetFlag(tile, value)
+    if value == 'yes' then tile:SetColorTexture(0,1,0,1)
+    elseif value == 'no' then tile:SetColorTexture(1,0,0,1)
+    else tile:SetColorTexture(.3,.3,.3,1) end
+end
+refreshTargetState = function()
+    local exists = safeTargetFlag(UnitExists)
+    local dead = 'unknown'
+    if exists == 'yes' then dead = safeTargetFlag(UnitIsDeadOrGhost) end
+    targetExistsState, targetDeadState = exists, dead
+    paintTargetFlag(targetExistsPixel, exists)
+    paintTargetFlag(targetDeadPixel, dead)
+end
 local successSeq, targetSeq, recentSuccess = 0,0,'none'
+
+local recentPainSuccessAt, recentPainTargetSeq = -math.huge, -1
 local shieldEstimateUntil, painEstimateUntil = 0,0
 local shieldState, painState = 'unknown','unknown'
+local fortitudeEstimateUntil, innerFireEstimateUntil = 0,0
+local fortitudeState, innerFireState = 'unknown','unknown'
 local SHIELD_DURATION, PAIN_DURATION = 30,18 -- configurable estimates, not claimed to be verified
+local FORTITUDE_DURATION, INNER_FIRE_DURATION = 1800,600
 local function paintBits(bits, number)
     for i,t in ipairs(bits) do
         if number % 2^i >= 2^(i-1) then t:SetColorTexture(1,1,1,1)
@@ -125,6 +170,8 @@ end
 local function redrawAuras()
     paintAura(shieldPixel,shieldState)
     paintAura(painPixel,painState)
+    paintAura(fortitudePixel,fortitudeState)
+    paintAura(innerFirePixel,innerFireState)
     paintBits(successBits,successSeq)
     paintBits(targetBits,targetSeq)
     if recentSuccess=='shield' then successPixel:SetColorTexture(0,1,0,1)
@@ -132,6 +179,9 @@ local function redrawAuras()
     elseif recentSuccess=='smite' then successPixel:SetColorTexture(1,1,1,1)
     elseif recentSuccess=='mind_blast' then successPixel:SetColorTexture(1,.5,0,1)
     elseif recentSuccess=='heal' then successPixel:SetColorTexture(0,1,1,1)
+    elseif recentSuccess=='renew' then successPixel:SetColorTexture(0,.5,1,1)
+    elseif recentSuccess=='fortitude' then successPixel:SetColorTexture(.1,.8,.3,1)
+    elseif recentSuccess=='inner_fire' then successPixel:SetColorTexture(.5,.5,1,1)
     else successPixel:SetColorTexture(.3,.3,.3,1) end
 end
 -- Game APIs are permitted where available. In Forever combat, aura records
@@ -152,6 +202,25 @@ local function findAuraSafely(unit, spellName, filter)
     if not ok then return 'unknown' end
     return result
 end
+-- Unlike combat aura queries, a readable out-of-combat player-buff nil
+-- can safely mean ABSENT. Refuse to conclude absence while aura secrets are
+-- enabled or when the required API is unavailable/restricted.
+local function findSelfBuffSafely(spell)
+    if not AuraUtil or not AuraUtil.FindAuraByName then return 'unknown' end
+    local ok, result = pcall(function()
+        if InCombatLockdown and InCombatLockdown() then return 'unknown' end
+        if C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret() then
+            return 'unknown'
+        end
+        local name = AuraUtil.FindAuraByName(spell,'player','HELPFUL')
+        if issecretvalue and issecretvalue(name) then return 'unknown' end
+        if name == nil then return 'absent' end
+        if canaccessvalue and not canaccessvalue(name) then return 'unknown' end
+        return 'present'
+    end)
+    if not ok then return 'unknown' end
+    return result
+end
 local function evaluateAuras()
     local now = GetTime()
     local shield = findAuraSafely('player','Power Word: Shield','HELPFUL')
@@ -163,6 +232,11 @@ local function evaluateAuras()
     if shield=='unknown' and now < shieldEstimateUntil then shield='estimated' end
     if pain=='unknown' and now < painEstimateUntil then pain='estimated' end
     shieldState, painState = shield,pain
+    local fortitude = findSelfBuffSafely('Power Word: Fortitude')
+    local innerFire = findSelfBuffSafely('Inner Fire')
+    if fortitude=='unknown' and now < fortitudeEstimateUntil then fortitude='estimated' end
+    if innerFire=='unknown' and now < innerFireEstimateUntil then innerFire='estimated' end
+    fortitudeState, innerFireState = fortitude,innerFire
     redrawAuras()
 end
 local function spellName(spellId)
@@ -183,20 +257,29 @@ local painRanks = {[589]=true,[594]=true,[970]=true,[992]=true,[2767]=true,[1089
 local mindBlastRanks = {[8092]=true,[8102]=true,[8103]=true,[8104]=true,[8105]=true,[8106]=true,[10945]=true,[10946]=true,[10947]=true}
 local smiteRanks = {[585]=true,[591]=true,[598]=true,[984]=true,[1004]=true,[6060]=true,[10933]=true,[10934]=true}
 local healRanks = {[2050]=true,[2052]=true,[2053]=true,[2054]=true,[2055]=true,[6063]=true,[6064]=true}
+local fortitudeRanks = {[1243]=true,[1244]=true,[1245]=true,[2791]=true,[10937]=true,[10938]=true}
+local innerFireRanks = {[588]=true,[7128]=true,[602]=true,[1006]=true,[10951]=true,[10952]=true}
+local renewRanks = {[139]=true,[6074]=true,[6075]=true,[6076]=true,[6077]=true,[6078]=true,[10927]=true,[10928]=true,[10929]=true}
 local function classSuccess(spellId)
     local name = spellName(spellId)
     if name == 'Power Word: Shield' then return 'shield' end
     if name == 'Shadow Word: Pain' then return 'pain' end
     if name == 'Smite' then return 'smite' end
     if name == 'Mind Blast' then return 'mind_blast' end
+    if name == 'Power Word: Fortitude' then return 'fortitude' end
+    if name == 'Inner Fire' then return 'inner_fire' end
+    if name == 'Renew' then return 'renew' end
     if name == 'Heal' or name == 'Lesser Heal' or name == 'Flash Heal'
-       or name == 'Greater Heal' or name == 'Renew' then return 'heal' end
+       or name == 'Greater Heal' then return 'heal' end
     -- Known Classic/Forever ranks as a language-independent fallback.
     if shieldRanks[spellId] then return 'shield' end
     if painRanks[spellId] then return 'pain' end
     if smiteRanks[spellId] then return 'smite' end
     if mindBlastRanks[spellId] then return 'mind_blast' end
     if healRanks[spellId] then return 'heal' end
+    if fortitudeRanks[spellId] then return 'fortitude' end
+    if innerFireRanks[spellId] then return 'inner_fire' end
+    if renewRanks[spellId] then return 'renew' end
     return nil
 end
 local function recordSuccess(id)
@@ -206,12 +289,18 @@ local function recordSuccess(id)
     recentSuccess=kind
     local now=GetTime()
     if kind=='shield' then shieldEstimateUntil=now+SHIELD_DURATION end
-    if kind=='pain' then painEstimateUntil=now+PAIN_DURATION end
+    if kind=='fortitude' then fortitudeEstimateUntil=now+FORTITUDE_DURATION end
+    if kind=='inner_fire' then innerFireEstimateUntil=now+INNER_FIRE_DURATION end
+    if kind=='pain' then
+        painEstimateUntil=now+PAIN_DURATION
+        recentPainSuccessAt, recentPainTargetSeq = now, targetSeq
+    end
     evaluateAuras()
 end
 local function newTarget()
     targetSeq=(targetSeq+1)%16
     painEstimateUntil=0
+    recentPainSuccessAt, recentPainTargetSeq = -math.huge, -1
     evaluateAuras()
 end
 redrawAuras()
@@ -228,9 +317,15 @@ local function redrawSignals()
     marker08:SetShown(signalsEnabled)
     shieldPixel:SetShown(signalsEnabled)
     painPixel:SetShown(signalsEnabled)
+    buffMarker:SetShown(signalsEnabled)
+    fortitudePixel:SetShown(signalsEnabled)
+    innerFirePixel:SetShown(signalsEnabled)
     successPixel:SetShown(signalsEnabled)
     for _,t in ipairs(successBits) do t:SetShown(signalsEnabled) end
     for _,t in ipairs(targetBits) do t:SetShown(signalsEnabled) end
+    targetStateMarker:SetShown(signalsEnabled)
+    targetExistsPixel:SetShown(signalsEnabled)
+    targetDeadPixel:SetShown(signalsEnabled)
     if not signalsEnabled then return end
     if casting then castingPixel:SetColorTexture(0,1,0,1)
     else castingPixel:SetColorTexture(.3,.3,.3,1) end
@@ -238,6 +333,7 @@ local function redrawSignals()
     elseif lastError == 'los' then errorPixel:SetColorTexture(.7,0,1,1)
     elseif lastError == 'facing' then errorPixel:SetColorTexture(0,.7,1,1)
     elseif lastError == 'failed' then errorPixel:SetColorTexture(1,0,0,1)
+    elseif lastError == 'pain_resist' then errorPixel:SetColorTexture(1,1,0,1)
     else errorPixel:SetColorTexture(.3,.3,.3,1) end
     for i, t in ipairs(bits) do
         if sequence % (2^i) >= 2^(i-1) then t:SetColorTexture(1,1,1,1)
@@ -247,7 +343,8 @@ end
 local function recordError(reason)
     -- UI_ERROR_MESSAGE often arrives alongside UNIT_SPELLCAST_FAILED.
     -- Keep the specific reason instead of overwriting it with generic failure.
-    if reason == 'failed' and (lastError == 'range' or lastError == 'los' or lastError == 'facing')
+    if reason == 'failed' and (lastError == 'range' or lastError == 'los' or
+                              lastError == 'facing' or lastError == 'pain_resist')
        and GetTime() - lastErrorAt < .5 then return end
     lastError = reason
     lastErrorAt = GetTime()
@@ -276,7 +373,25 @@ local function classifyError(message)
 end
 local signalErrorCount = 0
 local function safeProcessSignal(event, ...)
-    local arg1, arg2 = ...
+    local arg1, arg2, _, _, arg5 = ...
+    if event == 'UNIT_COMBAT' then
+        -- Forever restricts COMBAT_LOG_EVENT_UNFILTERED. UNIT_COMBAT can
+        -- expose a target RESIST/MISS and its school, but NOT its caster or
+        -- spell ID. Correlate only fresh target Shadow misses immediately
+        -- after our confirmed Pain cast. This is best-effort, not proof of
+        -- attribution when multiple casters attack the same target.
+        if arg1 ~= 'target' or (arg2 ~= 'RESIST' and arg2 ~= 'MISS') then return end
+        if issecretvalue and issecretvalue(arg5) then return end
+        if canaccessvalue and not canaccessvalue(arg5) then return end
+        if type(arg5) ~= 'number' or math.floor(arg5 / 32) % 2 ~= 1 then return end
+        local now = GetTime()
+        if recentPainTargetSeq ~= targetSeq or now - recentPainSuccessAt > 1.0 then return end
+        recentPainSuccessAt = -math.huge -- never signal the same cast twice
+        painEstimateUntil = 0           -- success does not imply application
+        evaluateAuras()
+        if painState ~= 'present' then recordError('pain_resist') end
+        return
+    end
     if event == 'UI_ERROR_MESSAGE' then
         local reason = classifyError(arg2)
         if reason then recordError(reason) end
@@ -292,6 +407,11 @@ local function safeProcessSignal(event, ...)
         redrawSignals()
         -- Modern events: unit, castGUID, spellID. Only record known successes.
         recordSuccess(select(3,...))
+    elseif event == 'UNIT_SPELLCAST_DELAYED' then
+        -- Pushback extends the existing cast; never set idle on DELAYED.
+        casting = true
+        castingAt = GetTime()
+        redrawSignals()
     elseif event == 'UNIT_SPELLCAST_STOP' or event == 'UNIT_SPELLCAST_CHANNEL_STOP' then
         casting = false
         redrawSignals()
@@ -328,9 +448,11 @@ end)
 local SIGNALS = CreateFrame('Frame')
 local eventNames = {
     'UI_ERROR_MESSAGE', 'UNIT_SPELLCAST_START', 'UNIT_SPELLCAST_STOP',
+    'UNIT_SPELLCAST_DELAYED',
     'UNIT_SPELLCAST_SUCCEEDED', 'UNIT_SPELLCAST_FAILED',
     'UNIT_SPELLCAST_INTERRUPTED', 'UNIT_SPELLCAST_FAILED_QUIET',
-    'UNIT_SPELLCAST_CHANNEL_START', 'UNIT_SPELLCAST_CHANNEL_STOP'
+    'UNIT_SPELLCAST_CHANNEL_START', 'UNIT_SPELLCAST_CHANNEL_STOP',
+    'UNIT_COMBAT'
 }
 for _, event in ipairs(eventNames) do
     -- Event availability varies across private-server clients.
@@ -352,6 +474,7 @@ ROOT:SetScript('OnUpdate', function(self, dt)
 end)
 redrawSignals()
 evaluateAuras()
+refreshTargetState()
 
 SLASH_PRIESTBRIDGE1 = '/priestbridge'
 SLASH_PRIESTBRIDGE2 = '/pb'
@@ -364,14 +487,20 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
     elseif msg == 'test los' then recordError('los')
     elseif msg == 'test facing' then recordError('facing')
     elseif msg == 'test failed' then recordError('failed')
+    elseif msg == 'test resist' then painEstimateUntil=0; evaluateAuras(); recordError('pain_resist')
     elseif msg == 'test cast' then casting = not casting; castingAt = GetTime(); redrawSignals()
     elseif msg == 'test pain' then recordSuccess(589)
     elseif msg == 'test shield' then recordSuccess(17)
     elseif msg == 'test mindblast' then recordSuccess(8092)
+    elseif msg == 'test fortitude' then recordSuccess(1243)
+    elseif msg == 'test innerfire' then recordSuccess(588)
     elseif msg == 'test target' then newTarget()
-    elseif msg == 'auras' then evaluateAuras(); print('PriestBridge aura status: shield='..shieldState..', pain='..painState..' (estimated=cast timer; unknown=unreadable)')
+    elseif msg == 'targetstate' then
+        refreshTargetState()
+        print('PriestBridge target state: exists='..targetExistsState..', dead='..targetDeadState..' (unknown=secret/unreadable)')
+    elseif msg == 'auras' then evaluateAuras(); print('PriestBridge auras: shield='..shieldState..', pain='..painState..', fortitude='..fortitudeState..', innerfire='..innerFireState..' (estimated=cast timer; unknown=unreadable)')
     else
-        print('PriestBridge v0.23.2: /pb show|hide|bindings|signals on/off|auras|test pain|test shield|test target|test range|test los|test facing|test cast')
+        print('PriestBridge v0.26.0: /pb targetstate | /pb compact|normal|top|bottom|show|hide|bindings|signals on/off|auras|test fortitude|test innerfire|test pain|test resist|test shield|test target|test range|test los|test facing|test cast')
     end
 end
 
@@ -391,6 +520,88 @@ for i=1,32 do
 end
 local semMarkerA = squareOnRow(180,0,8, 0,.75,.35)
 local semMarkerB = squareOnRow(196,0,8, .75,.4,0)
+
+-- Native StatusBars are necessary on clients that mark health/power values
+-- secret in combat. Never convert those protected values into RGB numbers.
+-- Compact mode retains 160-pixel fill resolution, but flattens the display
+-- into a 350x48 strip near a screen corner. Bottom-right is the default to
+-- avoid raid/buff UI at the top. The 32-byte
+-- semantic tiles remain 8x8 for robust full-byte color capture.
+local compactMode = false
+local compactAnchor = 'BOTTOMRIGHT'
+local function position(widget, x, y)
+    widget:ClearAllPoints()
+    widget:SetPoint('TOPLEFT', ROOT, 'TOPLEFT', x, -y)
+end
+local function setCompactMode(enabled)
+    compactMode = enabled == true
+    ROOT:ClearAllPoints()
+    if compactMode then
+        ROOT:SetSize(350, 48)
+        if compactAnchor == 'TOPRIGHT' then
+            ROOT:SetPoint('TOPRIGHT', UIParent, 'TOPRIGHT', -8, -8)
+        else
+            ROOT:SetPoint('BOTTOMRIGHT', UIParent, 'BOTTOMRIGHT', -12, 12)
+        end
+    else
+        ROOT:SetSize(FRAME_WIDTH, FRAME_HEIGHT)
+        ROOT:SetPoint('TOPLEFT', UIParent, 'TOPLEFT', 20, -165)
+    end
+    compactMarker:SetShown(compactMode)
+    local bars = {hp, mana, enemy}
+    for i, bar in ipairs(bars) do
+        bar:SetSize(160, compactMode and 4 or 12)
+        position(bar, 0, compactMode and (14 + (i-1)*7) or (20 + (i-1)*20))
+    end
+    local row = compactMode and 37 or 84
+    position(marker08, 0, row)
+    position(shieldPixel, 16, row)
+    position(painPixel, 32, row)
+    position(buffMarker, 160, row)
+    position(fortitudePixel, 176, row)
+    position(innerFirePixel, 192, row)
+    position(successPixel, 48, row)
+    for i, tile in ipairs(successBits) do position(tile, 64 + (i-1)*12, row) end
+    for i, tile in ipairs(targetBits) do position(tile, 112 + (i-1)*12, row) end
+    position(targetStateMarker, 212, row)
+    position(targetExistsPixel, 224, row)
+    position(targetDeadPixel, 236, row)
+    for i, tile in ipairs(semTiles) do
+        local columns = compactMode and 16 or 8
+        local col = (i-1)%columns
+        local r = math.floor((i-1)/columns)
+        position(tile, 180 + col*10, (compactMode and 14 or 20) + r*10)
+    end
+end
+local layoutLoader = CreateFrame('Frame')
+layoutLoader:RegisterEvent('ADDON_LOADED')
+layoutLoader:SetScript('OnEvent', function(_, _, addonName)
+    if addonName ~= 'PriestBridge' then return end
+    -- Old settings only recorded compact=true/false. Place those existing
+    -- compact strips at the less crowded bottom-right on the first upgrade.
+    if type(PriestBridgeSettings)=='table' and PriestBridgeSettings.compactAnchor=='TOPRIGHT' then
+        compactAnchor = 'TOPRIGHT'
+    else
+        compactAnchor = 'BOTTOMRIGHT'
+    end
+    if type(PriestBridgeSettings)=='table' and PriestBridgeSettings.compact==true then
+        setCompactMode(true)
+    end
+end)
+local function switchLayout(compact)
+    if type(PriestBridgeSettings)~='table' then PriestBridgeSettings={} end
+    PriestBridgeSettings.compact = compact
+    setCompactMode(compact)
+    print('PriestBridge telemetry: '..(compact and 'compact' or 'normal')..' mode')
+end
+local function switchCompactAnchor(anchor)
+    if type(PriestBridgeSettings)~='table' then PriestBridgeSettings={} end
+    compactAnchor = anchor
+    PriestBridgeSettings.compactAnchor = anchor
+    PriestBridgeSettings.compact = true
+    setCompactMode(true)
+    print('PriestBridge compact telemetry: '..(anchor=='TOPRIGHT' and 'top-right' or 'bottom-right'))
+end
 local semSeq=0
 local semGeneration=0
 local semBindings={}
@@ -700,7 +911,11 @@ end)
 -- Run /pb bindings *out of combat* to inspect enumeration and packet backlog.
 local previousPriestBridgeSlash = SlashCmdList.PRIESTBRIDGE
 SlashCmdList.PRIESTBRIDGE=function(msg)
-    if msg=='bindings' then
+    if msg=='compact' then switchLayout(true)
+    elseif msg=='normal' or msg=='full' then switchLayout(false)
+    elseif msg=='top' then switchCompactAnchor('TOPRIGHT')
+    elseif msg=='bottom' then switchCompactAnchor('BOTTOMRIGHT')
+    elseif msg=='bindings' then
         local count=0
         if type(GetNumBindings)=='function' then
             local ok,n=pcall(GetNumBindings)
