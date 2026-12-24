@@ -26,7 +26,8 @@ After a kill PriestBot targets the corpse, interacts with it, and the addon take
 screen allows: money, quest items, whole qualities, and items by name, ID or `contains:text`. It never
 walks to a corpse. It needs keys for **Target Last Target** and **Interact With Target** in WoW.
 The rules live in the addon, so after changing them type `/reload`. The addon switches off WoW's own Auto
-Loot, which you can turn on again in WoW if you stop using this. If an item does not fit, looting pauses until your bags change.
+Loot, which you can turn on again in WoW if you stop using this. If an item does not fit or cannot
+be read, PriestBot says so and looting pauses until your bags change.
 
 ## Discord
 

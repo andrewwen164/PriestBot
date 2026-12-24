@@ -81,3 +81,12 @@ def test_every_screen_opens(app):
     for name in app.screens:
         app.show(name)
         app.root.update()
+
+
+def test_useful_items_are_added_once(app):
+    app.items.insert("end", "wool cloth")
+    app.add_useful_items()
+    lines = app.items.get("1.0", "end").strip().splitlines()
+    assert lines[0] == "wool cloth" and "Wool Cloth" not in lines and "Silk Cloth" in lines
+    app.add_useful_items()
+    assert app.items.get("1.0", "end").strip().splitlines() == lines

@@ -1,4 +1,4 @@
--- PriestBridge v1.1.0: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.1.1: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
 -- drawing is pick items from an open loot window, following the rules below.
@@ -368,9 +368,11 @@ local lootOpen, lootBlocked, lootSeq = false, false, 0
 do
     local started, waitingFor, visit = false, nil, 0
 
+    -- true or false, or nil if the client does not say what the item is
     local function wanted(slot)
         local ok, _, name, _, currency, quality, locked, quest, _, _, coin = pcall(GetLootSlotInfo, slot)
-        if not ok or secret(name) or type(name) ~= 'string' or secret(locked) or locked then return false end
+        if not ok or secret(name) or secret(locked) then return nil end
+        if name == nil or locked then return false end -- already taken, or not ours
         if (not secret(coin) and coin) or (not secret(currency) and currency) then return LOOT.money end
         if not secret(quest) and quest then return LOOT.quest end
         local low = string.lower(name)
@@ -382,21 +384,30 @@ do
             local valid, found = pcall(string.find, name, pattern)
             if valid and found then return true end
         end
-        if next(LOOT.ids) then
-            local got, link = read(GetLootSlotLink, slot)
-            local id = got and type(link) == 'string' and tonumber(string.match(link, 'item:(%d+)'))
-            if id and LOOT.ids[id] then return true end
+        local got, link = read(GetLootSlotLink, slot)
+        link = got and type(link) == 'string' and link or nil
+        local id = link and tonumber(string.match(link, 'item:(%d+)'))
+        if id and LOOT.ids[id] then return true end
+        if (secret(quality) or type(quality) ~= 'number') and link then
+            local known, _, _, itemQuality = pcall(GetItemInfo, link)
+            quality = known and itemQuality or nil
         end
-        return not secret(quality) and LOOT.quality[quality or -1] == true
+        if secret(quality) or type(quality) ~= 'number' then return nil end
+        if LOOT.quality[quality] then return true end
+        if next(LOOT.ids) and not id then return nil end
+        return false
     end
     local function takeNext()
         local ok, count = read(GetNumLootItems)
-        for slot = 1, ok and type(count) == 'number' and count or 0 do
-            if wanted(slot) then
+        local unreadable = not ok or type(count) ~= 'number'
+        for slot = 1, unreadable and 0 or count do
+            local take = wanted(slot)
+            if take == nil then unreadable = true end
+            if take then
                 waitingFor = slot
                 local thisVisit = visit
                 pcall(LootSlot, slot)
-                C_Timer.After(1.5, function()
+                C_Timer.After(2, function()
                     if visit == thisVisit and waitingFor == slot then
                         lootBlocked = true -- most likely the bags are full
                         pcall(CloseLoot)
@@ -405,6 +416,7 @@ do
                 return
             end
         end
+        if unreadable then lootBlocked = true end -- say so instead of leaving it silently
         pcall(CloseLoot)
     end
     local function later(delay)
@@ -436,6 +448,14 @@ do
         if lootOpen then lootSeq = (lootSeq + 1) % 16 end
         lootOpen, started, waitingFor, visit = false, false, nil, visit + 1
     end
+    -- WoW's own Auto Loot would take everything before the rules apply.
+    function handlers.CVAR_UPDATE()
+        if not LOOT.enabled then return end
+        local ok, value = read((C_CVar and C_CVar.GetCVar) or GetCVar, 'autoLootDefault')
+        if not ok or value ~= '0' then
+            pcall((C_CVar and C_CVar.SetCVar) or SetCVar, 'autoLootDefault', '0')
+        end
+    end
     function handlers.BAG_UPDATE_DELAYED() lootBlocked = false end
 end
 
@@ -448,8 +468,7 @@ function handlers.PLAYER_ENTERING_WORLD()
     casting, channeling, moving = false, false, false
     loadNames()
     keysDirty = true
-    -- WoW's own Auto Loot would take everything before the rules apply.
-    if LOOT.enabled then pcall((C_CVar and C_CVar.SetCVar) or SetCVar, 'autoLootDefault', '0') end
+    handlers.CVAR_UPDATE()
 end
 
 ---------------------------------------------------------------------------
@@ -646,6 +665,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.1.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.1.1: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

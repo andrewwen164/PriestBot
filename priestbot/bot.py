@@ -108,7 +108,7 @@ class Bot:
                 self.emit("log", "Bind a key to Target Nearest Enemy, or the bot cannot pick targets.")
         decision = self.engine.decide(state, keys, now)
         if state.loot_blocked and not self.bags_full:
-            self.emit("log", "An item did not fit. Your bags are probably full, so looting is paused.")
+            self.emit("log", "Some loot was left behind. Your bags are probably full. Looting waits until they change.")
         self.bags_full = state.loot_blocked
         if decision.stop:
             if state.player_dead and self.live:

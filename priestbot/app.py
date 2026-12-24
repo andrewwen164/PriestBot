@@ -16,7 +16,7 @@ from . import __version__, notify, widgets as ui
 from .bot import TURN_S, Bot, Watcher
 from .config import Config
 from .keybindings import ACTION_LABELS, binding_from_event, normalize_binding
-from .loot import QUALITIES, parse_items, signature
+from .loot import QUALITIES, USEFUL_ITEMS, parse_items, signature
 from .protocol import State
 from .setup_check import DONE, TODO, WARNING, Setup, addon_is_current, next_step, steps
 
@@ -260,6 +260,8 @@ class App:
         self.items.edit_modified(False)
         self.items.bind("<<Modified>>", lambda _: self.items.edit_modified() and self._loot_changed())
         bar.configure(command=self.items.yview)
+        ui.Button(box, "Add useful bags, cloth and materials", self.add_useful_items).pack(
+            anchor="w", pady=(ui.px(8), 0))
         self.loot_message = ui.label(page, "", 10, ui.MUTED, wrap=560)
         self.loot_message.pack(fill="x")
         self.loot_button = ui.Button(page, "Save loot rules", self.save_loot, ui.LINE, 11, 42)
@@ -531,6 +533,17 @@ class App:
         self.items.edit_modified(False)
         self.loot_button.set("Save loot rules", ui.GREEN)
         self.loot_message.configure(text="You have unsaved changes.", fg=ui.AMBER)
+
+    def add_useful_items(self) -> None:
+        lines = self.items.get("1.0", "end").strip().splitlines()
+        have = {line.strip().lower() for line in lines}
+        new = [name for name in USEFUL_ITEMS if name.lower() not in have]
+        if new:
+            self.items.delete("1.0", "end")
+            self.items.insert("1.0", "\n".join([*lines, *new]))
+            self._loot_changed()
+        else:
+            self.loot_message.configure(text="They are already on your list.", fg=ui.TEXT)
 
     def save_loot(self) -> None:
         try:

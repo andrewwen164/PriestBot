@@ -99,6 +99,7 @@ class Game:
         self.bags_full, self.drop_target = bags_full, drop_target
         self.window = None          # the open loot window
         self.corpse = None
+        self.auto_loot, self.item_info = "1", {}
         self.taken, self.bad_interacts = [], 0
         self.lua = lua51.LuaRuntime(unpack_returned_tuples=True)
         self.lua.execute(ENV)
@@ -163,13 +164,20 @@ class Game:
             if item is None:
                 return None
             name, quality = item
+            quality = secret if quality == "hidden" else quality
             return (1, name, 1, None, quality, False, name == "Quest Paw", None, None, name == "coin")
         g.C_Timer = table({"After": wrap(lambda delay, fn: self.later(delay, fn))})
         g.GetNumLootItems = wrap(lambda: len(self.window or ()))
         g.GetLootSlotInfo = wrap(slot_info)
         g.LootSlot = wrap(lambda slot: self.later(self.latency, lambda: self._take(slot)))
         g.CloseLoot = wrap(self._close_loot)
-        g.SetCVar = wrap(lambda *_: None)
+        g.GetLootSlotLink = wrap(lambda slot: f"item:7:{self.window[slot - 1][0]}")
+        g.GetItemInfo = wrap(lambda link: (link, link, self.item_info.get(link.split(":")[2])))
+        g.GetCVar = wrap(lambda _: self.auto_loot)
+
+        def set_cvar(_, value):
+            self.auto_loot = value
+        g.SetCVar = wrap(set_cvar)
 
     # ---------------------------------------------------------------- playing
     def later(self, delay, fn):

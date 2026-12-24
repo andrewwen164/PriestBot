@@ -39,3 +39,24 @@ def test_corpse_out_of_reach_is_left_behind():
     game = Game(rules=cfg)  # interacting does nothing
     play(game, 60, cfg=cfg)
     assert game.kills >= 2
+
+
+def test_an_item_the_client_hides_is_looked_up_or_reported():
+    cfg = Config()
+    game = Game(rules=cfg, loot=[("Blue Ring", "hidden"), ("coin", 0)])
+    game.item_info = {"Blue Ring": 3}
+    bot = play(game, 40, cfg=cfg)
+    assert "Blue Ring" in game.taken and not any("left behind" in str(v) for _, v in bot.out)
+    game = Game(rules=cfg, loot=[("Blue Ring", "hidden"), ("coin", 0)])
+    bot = play(game, 40, cfg=cfg)
+    assert "coin" in game.taken and "Blue Ring" not in game.taken
+    assert any("left behind" in str(v) for _, v in bot.out)
+
+
+def test_wow_auto_loot_stays_off_while_the_rules_are_on():
+    game = Game(rules=Config())
+    assert game.auto_loot == "0"
+    game.auto_loot = "1"
+    game.fire("CVAR_UPDATE", "autoLootDefault", "1")
+    assert game.auto_loot == "0"
+    assert Game(rules=Config(loot=False)).auto_loot == "1"

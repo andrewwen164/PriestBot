@@ -8,6 +8,14 @@ import zlib
 from .config import Config
 
 QUALITIES = ("Gray", "White", "Green", "Blue", "Purple", "Orange")
+# Common items that sell or craft well, from PriestBot 0.38. Green and better need no name.
+USEFUL_ITEMS = (
+    "Large Brown Sack", "Large Blue Sack", "Large Green Sack", "Large Red Sack", "Large Knapsack",
+    "Journeyman's Backpack", "Wool Cloth", "Silk Cloth", "Mageweave Cloth", "Runecloth", "Felcloth",
+    "Spider's Silk", "Thick Spider's Silk", "Shadow Silk", "Ironweb Spider Silk",
+    "Elemental Fire", "Elemental Earth", "Elemental Water", "Elemental Air",
+    "Heart of Fire", "Core of Earth", "Globe of Water", "Heart of the Wild",
+    "Small Flame Sac", "Large Venom Sac", "Larval Acid", "Powerful Mojo")
 BEGIN, END = "-- LOOT_RULES_BEGIN\n", "-- LOOT_RULES_END"
 
 
@@ -26,6 +34,8 @@ def parse_items(text: str) -> list[str]:
         elif kind.lower() in ("contains", "pattern"):
             if not rest.strip() or rest.strip().endswith("%"):
                 raise ValueError(f"'{value}' is not finished. Try contains:cloth")
+            if "(?" in rest:
+                raise ValueError("Patterns are Lua patterns. To ignore capital letters, use contains: instead.")
             value = f"{kind.lower()}:{rest.strip()}"
         items.setdefault(value if value.startswith("pattern:") else value.lower(), value)
     return list(items.values())
