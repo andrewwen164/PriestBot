@@ -8,9 +8,9 @@ from priestbot.background_input import (
 )
 
 
-def obs(tgt=1, hp=1, mana=1, error=None, seq=0, target_seq=0):
+def obs(tgt=1, hp=1, mana=1, error=None, seq=0, target_seq=0, vision_x=.5):
     return Observation(hp, mana, tgt, False, error, seq,
-                       target_seq=target_seq)
+                       target_seq=target_seq, vision_target_x=vision_x, vision_target_confidence=.95)
 
 
 def test_movement_off_by_default_range_skips():
@@ -22,7 +22,7 @@ def test_movement_off_by_default_range_skips():
 
 
 def test_range_approaches_in_short_steps_and_retries_opener():
-    c = Config(main_damage='mind_blast_wand', enable_movement=True, use_pain=True)
+    c = Config(main_damage='mind_blast_wand', enable_movement=True, enable_vision_approach=True, use_pain=True)
     e = PriestEngine(c)
     assert e.update(obs(), 0).action == 'mind_blast'
     # The original Mind Blast attempt must finish/time out before moving.
@@ -43,7 +43,7 @@ def test_range_moves_only_after_new_event_and_target():
 
 
 def test_approach_limit_clears_target_not_endless_walking():
-    c = Config(main_damage='mind_blast_wand', enable_movement=True,
+    c = Config(main_damage='mind_blast_wand', enable_movement=True, enable_vision_approach=True,
                approach_max_pulses=1)
     e = PriestEngine(c)
     assert e.update(obs(), 0).action == 'mind_blast'
@@ -54,13 +54,12 @@ def test_approach_limit_clears_target_not_endless_walking():
     assert 'limit' in failure.reason.lower()
 
 
-def test_facing_error_turns_then_retries():
-    e = PriestEngine(Config(main_damage='mind_blast_wand',enable_movement=True))
+def test_facing_error_requires_measured_player_facing():
+    e = PriestEngine(Config(main_damage='mind_blast_wand',enable_movement=True, enable_vision_approach=True))
     assert e.update(obs(), 0).action == 'mind_blast'
-    r=e.update(obs(error='facing',seq=1),2.2)
-    assert r.action=='turn_right'
-    assert e.update(obs(error='facing',seq=1),2.3).action is None
-    assert e.update(obs(error='facing',seq=1),2.75).action == 'mind_blast'
+    r=e.update(obs(error='facing',seq=1,vision_x=.8),2.2)
+    assert r.stop and r.action is None
+    assert 'needs fresh player facing' in r.reason
 
 
 def test_los_still_skips_without_walking():

@@ -10,11 +10,14 @@ def test_combat_rotation_and_kill():
     assert e.update(Observation(1,.80,1),4).action=="wand"
     assert e.update(Observation(1,.70,.95),6).action is None
     assert e.update(Observation(1,.70,.8),8).action is None
-    assert e.update(Observation(.4,.70,.65),10).action=="heal"
-    assert e.update(Observation(.8,.60,.55),12).action is None
-    assert e.update(Observation(.8,.60,.55),13.3).action is None  # pushback guard
-    assert e.update(Observation(.8,.60,.55),16.6).action=="wand"
-    assert e.update(Observation(.8,.60,0,target_dead=True),18.5).action=="next_target"
+    # Proactive Shield at t0 was never confirmed; emergency Shield must be
+    # reattempted before the vulnerable casted Heal, even within 19 seconds.
+    assert e.update(Observation(.4,.70,.65),10).action=="shield"
+    assert e.update(Observation(.4,.70,.65,shield_aura='present'),12).action=="heal"
+    assert e.update(Observation(.8,.60,.55),14).action is None
+    assert e.update(Observation(.8,.60,.55),15.3).action is None  # pushback guard
+    assert e.update(Observation(.8,.60,.55),18.6).action=="pain"
+    assert e.update(Observation(.8,.60,0,target_dead=True),20.5).action=="next_target"
 
 
 def test_low_mana_rests_without_drinking():

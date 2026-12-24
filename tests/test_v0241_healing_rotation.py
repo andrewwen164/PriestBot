@@ -11,12 +11,12 @@ def observation(hp=1.0, mana=1.0, target=0.0, *, shield=None, casting=None, targ
 
 
 @pytest.mark.parametrize('target', (0.0, 1.0))
-def test_casted_heal_threshold_is_consistently_60_percent(target):
+def test_casted_heal_threshold_is_consistently_55_percent(target):
     cfg = Config(use_shield=False, use_renew=False)
-    assert cfg.heal_below == .60
-    assert PriestEngine(cfg).update(observation(.60, .90, target), 0).action == 'heal'
-    assert PriestEngine(cfg).update(observation(.599, .90, target), 0).action == 'heal'
-    assert PriestEngine(cfg).update(observation(.601, .90, target), 0).action != 'heal'
+    assert cfg.heal_below == .55
+    assert PriestEngine(cfg).update(observation(.55, .90, target), 0).action == 'heal'
+    assert PriestEngine(cfg).update(observation(.549, .90, target), 0).action == 'heal'
+    assert PriestEngine(cfg).update(observation(.551, .90, target), 0).action != 'heal'
 
 
 def test_renew_requires_opt_in_and_is_not_cast_at_90_to_100_percent():
@@ -76,12 +76,14 @@ def test_preparation_does_not_repeat_during_failed_target_searches():
     assert engine.update(observation(.72, .85, shield='absent'), 20).action == 'next_target'
 
 
-def test_heal_then_renew_then_shield_when_both_enabled():
+def test_shield_then_heal_then_renew_when_all_enabled():
     engine = PriestEngine(Config(use_heal=True, use_renew=True, use_shield=True))
-    assert engine.update(observation(.55, 1), 0).action == 'heal'
-    assert engine.update(observation(.72, .95), 5).action is None
-    assert engine.update(observation(.72, .95), 6.6).action == 'renew'
-    assert engine.update(observation(.72, .88), 8.6).action == 'shield'
+    assert engine.update(observation(.55, 1), 0).action == 'shield'
+    # Observe the protective aura; a keypress by itself is not proof.
+    assert engine.update(observation(.55, .95, shield='present'), 1.8).action == 'heal'
+    assert engine.update(observation(.72, .90), 5).action is None
+    assert engine.update(observation(.72, .90), 8.4).action == 'renew'
+    # No second Shield during the same pre-pull window.
     assert engine.update(observation(.72, .80, shield='present'), 10.6).action == 'next_target'
 
 
@@ -94,10 +96,15 @@ def test_legacy_custom_keys_migrate_renew_without_overwriting_existing_binds():
     assert cfg.keys['mind_blast'] == '9'
     assert cfg.keys['renew'] == '0'
     assert not cfg.use_renew
-    assert validate_bindings(cfg.keys)['renew'] == '0'
+    # Imported Escape is preserved for disclosure but may not be saved as
+    # an automated clear-target binding: it risks opening the WoW menu.
+    from pytest import raises
+    with raises(ValueError, match='not Escape'):
+        validate_bindings(cfg.keys)
+    assert validate_bindings({**cfg.keys, 'clear_target': 'shift+f12'})['renew'] == '0'
 
 
 def test_old_installed_heal_threshold_migrates_but_custom_threshold_survives():
-    assert Config.from_dict({'heal_below': .45}).heal_below == .60
+    assert Config.from_dict({'heal_below': .45}).heal_below == .55
     assert Config.from_dict({'heal_below': .52}).heal_below == .52
-    assert Config.from_dict({}).heal_below == .60
+    assert Config.from_dict({}).heal_below == .55

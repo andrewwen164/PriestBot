@@ -22,7 +22,7 @@ APP_NAME = "PriestBot"
 DEFAULT_WOW_ADDONS = r"C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns"
 SETTINGS_FILENAME = "install_settings.json"
 STATUS_FILENAME = "last_update_status.json"
-APP_VERSION = "0.26.0"
+APP_VERSION = "0.38.2"
 REQUIRED = {
     "launch.py", "requirements.txt", "run_windows.bat",
     "priestbot/__init__.py", "priestbot/app.py", "priestbot/install_core.py",
@@ -57,6 +57,7 @@ def allowed_release_path(name: str) -> bool:
         return parts[1].endswith(".py") and parts[1].replace("_", "").replace(".py", "").isalnum()
     if len(parts) == 2 and parts[0] == "tests":
         return parts[1].startswith("test_") and parts[1].endswith(".py") and parts[1][5:-3].replace("_", "").isalnum()
+    # Old 0.34 ZIP updaters accept exactly these two addon paths.
     return name in {"addons/PriestBridge/PriestBridge.lua", "addons/PriestBridge/PriestBridge.toc"}
 
 
@@ -310,6 +311,12 @@ def install_addon_for_user(root: Path, *, allow_elevation: bool = True) -> bool:
     directory = Path(settings["addons_dir"])
     source_dir = root / "addons" / "PriestBridge"
     try:
+        # Only the user's already-saved local config controls selective loot.
+        # The installed source's one marked policy block is rewritten before
+        # the familiar two-file addon copy, preserving the old ZIP allowlist.
+        from .config import Config
+        from .loot_policy import write_policy, ADDON_POLICY_NAME
+        write_policy(source_dir / ADDON_POLICY_NAME, Config.load())
         changed = copy_addon(source_dir, directory, root / "backups" / "addons")
         log(root, f"PriestBridge {'installed/updated' if changed else 'already up to date'}: {directory}")
         settings["addon_pending"] = False

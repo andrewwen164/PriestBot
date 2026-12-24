@@ -1,3 +1,1486 @@
+# PriestBot v0.38.2 — Patrol-safe Fortitude and Inner Fire upkeep
+
+- **Fix:** the A ⇄ B patrol fast path was running before the optional Fortitude and Inner Fire checks; enabled buffs could therefore be skipped for entire patrol sessions. Both now run during safe out-of-combat windows before returning to patrol movement.
+- A recorded route, completed 360° survey, or repeated unsuccessful Tab searches no longer prevents enabled self-buffs from refreshing. The bot never intentionally interrupts an active cast, Heal, drinking, looting, or an observable attack/combat situation to rebuff.
+- Absent aura signals can be retried, but no more often than every 20 seconds during a single idle/patrol episode. A new real target resets that episode. Normal GCD checks still apply, and a GCD-blocked attempt does not consume the retry budget.
+- At worker startup, activity logs now explicitly show whether each self-buff is ON or OFF and the configured action-bar key. **Both toggles remain OFF by default**; users must enable them in Combat Rotation and bind the correct WoW actions (fresh defaults are Fortitude Shift+1 and Inner Fire Shift+2). Existing saved opt-in choices and bindings are preserved.
+- Buffs still require at least 50% mana and usable addon aura telemetry. An unreadable/unknown aura after an unconfirmed keypress is not proof that the buff landed: this release does not invent a cast confirmation. Verify `/pb auras` and the action-bar mapping if neither buff fires.
+- PriestBridge Lua is unchanged from v0.38.1. Test on a supervised A/B patrol and confirm `DO fortitude` / `DO inner_fire` followed by readable aura states.
+
+---
+
+# PriestBot v0.38.1 — Bounded Shadow Word: Pain failure retry
+
+- A freshly correlated **generic spell failed/cooldown** signal immediately after Pain now schedules a GCD-safe retry, even when the addon shows only an *estimated* aura. Previously only a special `pain_resist` event queued this retry.
+- Retains **at most 2 retries per target**, your custom minimum target HP (default 35%), minimum mana, GCD, and a positive aura check. After repeated failures it falls back to wanding instead of spamming.
+- A spellcast-success signal confirms the server accepted a cast, **not that the debuff landed**. Log now says so for Pain. When Forever suppresses miss/target-aura telemetry, an undetected miss can still be impossible to identify; this release does not blindly recast on unknown aura alone.
+- PriestBridge Lua is unchanged; no new addon parser exposure. Verify behavior with in-game logs under supervision.
+
+---
+
+# PriestBot v0.38.0 — Fear-aware multi-mob defense and 55% Heal
+
+- Keep v0.37.9 patrol on/off diagnostics unchanged.
+- Heal below 55% HP for ALL mob counts (older shipped 60% and 78% defaults migrate automatically). Custom Heal thresholds other than the old defaults survive. Early multi-mob Shield remains enabled when selected.
+- Optional Psychic Scream: enable **Psychic Scream (2+ nearby mobs; experimental)** under Combat Rotation. Bind a WoW action-bar slot or macro with `/cast Psychic Scream`, and match **Psychic Scream** in Spell key bindings (suggested Shift+8). It is DISABLED until you opt in.
+- Trigger requires player in combat, 2+ positively reported attackers, 2+ engaged mobs, 2+ attacking mobs within about eight yards, HP <=65%, mana >=25%, and no active player cast; respects game/estimated GCD and conservative 31.5s cooldown. A keypress does not confirm the fear landed.
+- Important: Rank 1 only fears up to two enemies, fear may break from damage, and frightened mobs may bring back additional enemies. Test under supervision away from extra packs. No native spell-cooldown or fear-aura confirmation is available yet; this is a deterministic first-stage policy, not ML-trained behavior.
+- Leave **Stop Wand before Heal** enabled with a working `/stopcasting` macro when using the defense sequence. Actual Lua 5.1 and in-game behavior require verification.
+
+---
+
+## v0.37.9: visible patrol status and safe scan handoff
+
+- Show clear **PATROL ENABLED / PATROL OFF** status directly under the saved A⇄B route.
+- Log the actual patrol state on every worker start, including missing setup prerequisites.
+- When a full 360 scan ends and a saved route is disabled, explicitly report that the worker is using stationary search instead of implying it is waiting on respawns.
+- Treat a hard recorded navigation fault as a stop even when native combat telemetry is unknown; never keep spinning with a faulted navigator.
+- Do not silently opt into movement: to enable a saved trail, check **Enable patrol after camera/Tab scan** in Setup & Tools. Movement, vision, and addon telemetry must also be enabled.
+- Does not change the PriestBridge Lua addon. In-game Windows client validation remains required.
+
+## v0.37.8: post-loot corpse targeting + no-Escape safety
+
+**Fix:** A dead corpse could remain selected after `LOOT CLOSED`. Combat correctly went back to PATROL, but the live continuous-W probe rejected *any* target and immediately released W. The bot now enters a bounded post-loot clear-target state, confirms the corpse was deselected from the next PriestBridge observation, then resumes the A ⇄ B route. Unconfirmed clearance stops safely instead of a forever `DO move_forward`/`Released W` loop.
+
+**Important one-time setup:** `Esc` can open the WoW game menu if the selected target disappeared before the key arrives. PriestBot no longer sends it for `clear_target`, including old installations. In WoW use `/macro` to create this macro:
+
+```text
+/cleartarget
+```
+
+Place the macro on an action bar and bind a dedicated key such as **Shift+F12**. In PriestBot open **Configure spell keys** and assign **Clear target = shift+f12**. Verify the macro manually both with a corpse selected and with no target; it should never open a menu. Reopening an existing saved `config.json` still preserves its prior `esc` binding, but the worker refuses to dispatch `clear_target` until this is fixed. Fresh installs default to `shift+f12` but still require creating/binding the macro in-game. The app cannot verify your actual WoW action-bar binding.
+
+**Also:** input dispatch now checks for a pause request immediately before sending a key. The post-loot clear-target logic only runs for a confirmed selected corpse and has at most two attempts. No PriestBridge Lua source changes; no new Lua compatibility risk from this patch. Unit tests and release validation cover these transitions, but live gameplay remains unverified.
+
+**Upgrade:** Stop PriestBot → Setup & Tools → Update from ZIP → restart. Preserve the saved route and local `config.json`. Set up the clear-target macro before enabling live input.
+
+---
+
+## v0.37.7: false obstacle and PAUSED ↔ SEARCH loop fix
+
+- **Fixed a confirmed root cause of false obstacle reports.** A planned W
+  command used to start a 0.36-second movement-progress timer before the
+  Windows input motor had actually pressed W. After repeated short or delayed
+  decisions this wrongly attempted six jump recoveries and declared a wall.
+- A ⇄ B routes now track continuous forward progress **only after the driver
+  has sent W down**. The foreground motor uses fresh PriestBridge positions,
+  a 3-second straight-walking interval, and at least five fresh position
+  samples before deciding a prolonged no-motion condition is real. Corrections
+  and in-place turns do not count as failed forward movement.
+- No automatic six-jump obstacle recovery from unverified, planned actions.
+  Genuine prolonged lack of movement stops safely with a diagnostic indicating
+  possible W binding/input, immobilization, collision, or telemetry issues;
+  it **does not claim that an obstacle was seen**.
+- **Fixed the repeated `STATE PAUSED -> SEARCH -> PAUSED` loop.** RecoveryCoordinator
+  had been interpreting terminal patrol failures as unreachable targets and
+  clearing the target, re-entering SEARCH on each tick. Terminal patrol errors
+  now stop the worker without target-skip recovery.
+- Keep existing saved A ⇄ B routes, continuous walking, moving Tab checks,
+  custom search distance, and combat logic unchanged.
+- Added unit tests for pre-input idle false positives, real key-down timing,
+  fresh-versus-stale telemetry, steering grace, observed travel, and terminal
+  stop preservation. In-game Windows input and actual WoW obstacles are not
+  simulated by the test suite.
+- PriestBridge Lua source is **unchanged**; no new Lua parser risks or added
+  main-chunk locals. Only the Python desktop app and installer metadata change.
+
+**Upgrade:** Stop PriestBot → Setup & Tools → Update from ZIP → choose the
+v0.37.7 ZIP → restart. Existing A ⇄ B trail stays saved. Supervise a run
+on open ground. If you get `continuous W produced only ...yd`, check that W
+is truly bound to move forward (not typing in chat), WoW is foreground, and
+`/pb patrolpos` is updating both position and facing while you manually walk.
+
+## v0.37.6: A ⇄ B patrol scan-loop recovery
+
+- Fixed a confirmed state-machine failure mode: a blocked, stale, or unavailable
+  patrol used to **turn off route movement and silently fall back to endless
+  stationary Tab / 360° searches**. It now stops with the exact navigation
+  reason and a useful instruction; the foreground driver releases held input.
+- Time-based fallback full 360° searches now require **measured route travel**
+  since the previous full scan. Simply standing at an endpoint or repeating
+  decisions no longer starts another scan when distance has not increased.
+- An already-paused navigator cannot restart the stationary survey through
+  an alternate search-state path. Recoverable pose interruptions still wait
+  briefly; persistent missing/stale pose and uncorrectable turning/stuck input
+  stop visibly, rather than silently abandoning A ⇄ B movement.
+- Added explicit endpoint logs: `reached B; reversing toward A` and the
+  matching A → B return. The recorded path and custom scan yardage remain saved.
+- Added deterministic tests for repeated A → B → A cycles, resuming B → A
+  after a full survey, no rescan without movement, and route fault handling.
+- PriestBridge Lua is **byte-for-byte unchanged** from the previous hotfix;
+  there are no new Lua globals or parser constructs. This release does not
+  claim to reproduce the user's live in-game symptom without their logs.
+
+**Upgrade:** Stop PriestBot → Setup & Tools → Update from ZIP → choose the
+v0.37.6 ZIP → restart. Use live input only while supervising the first full
+A → B → A trip. If it stops, copy the final `PATROL PAUSED` reason and nearby
+logs: this distinguishes stale position, turn-key trouble, route drift and a
+physical obstacle without hiding the failure behind more 360 scans.
+
+## v0.37.5: Multi-mob survival
+
+- Earlier Shield and Heal for **confirmed** 2+ attackers, with a higher threshold for 3+.
+- Faster Shield/Heal dispatch under multiple attackers while preserving GCD gates.
+- No new pull until health/mana recover following a multi-mob encounter.
+- Optional **experimental** 0.24-second strafe-kite only along a recorded, validated trail, with readable threat, Shield and Pain active, no cast in progress, and a strict two-pulse limit. OFF by default. Verify your Q/E strafe keys before enabling.
+- The existing Stop Wand before Heal setting remains opt-in, and requires an actual /stopcasting macro.
+- PriestBridge Lua is unchanged from v0.37.4.
+
+## v0.37.4 — moving mob acquisition during continuous patrol
+
+- While following a verified A ⇄ B trail with continuous W, periodically press
+  the existing `next_target` binding (Tab by default), without stopping or
+  steering away from the recorded route. Defaults to **every 0.75 seconds**.
+- New **Setup & Tools → Recorded patrol** options: turn moving Tab searches
+  on/off (default on), and tune cadence from 0.5 to 5 seconds. The recorded
+  route and your yardage interval for stationary 360-degree surveys remain
+  unchanged.
+- Moving Tab is allowed only with foreground game focus, healthy/peaceful
+  telemetry, an explicit addon **no selected target** indication, and a safe
+  live patrol steering decision. A selected target/corpse, threat, health/mana
+  gate, stale pose, route endpoint, focus loss, or driver failure releases W
+  and returns control to the main combat/loot/search logic.
+- The moving search itself does **not** claim that it found a mob; the game
+  addon must confirm a selected target on a subsequent sample. No extra Lua
+  fields, hooking, or in-game addon logic is required.
+- **PriestBridge.lua is byte-for-byte unchanged** from the 0.37.2 Lua syntax
+  hotfix, including the fix for the 200-local limit and ambiguous statement.
+
+## v0.37.3 — smooth continuous A ⇄ B patrol
+
+- The bot now holds W continuously for up to 10 seconds with fresh PriestBridge
+  position/safety checks approximately every 140 ms. It does not release W
+  after every small recorded waypoint.
+- Pure-pursuit steering uses an 8.5-yard lookahead target interpolated along
+  the verified trail; a sharp bend reduces the lookahead to 2.7 yards.
+- Small heading corrections use the configured left/right turn keys **while
+  forward remains held**. Sharp turns stop forward motion and realign.
+- Custom yardage still triggers the complete 360-degree survey after observed
+  travel. Combat, target detection, death, low health/mana, stale telemetry,
+  obstacles and game focus loss stop or release movement.
+- Rejoining the route after a fight remains position-verified. No obstacle
+  avoidance or live-game route validation is implied.
+- **Lua addon source is byte-identical to v0.37.2**, retaining the prior
+  compilation and Lua 5.1 syntax hotfixes; only the TOC version was bumped.
+
+# PriestBot v0.37.2 — Lua 5.1 Syntax Compatibility Hotfix
+
+Fixes WoW's `PriestBridge.lua:1651: ambiguous syntax (function call x new
+statement) near '('` message, which surfaced after the 200-local-variable
+fix. The semantic subsystem and nameplate-vision subsystem are two separate
+parenthesized function initializers; the WoW Lua parser needs an explicit
+semicolon between adjacent initializers. This release adds that statement
+separator. All existing telemetry, combat, patrol, loot and UI behavior is
+otherwise unchanged.
+
+**Install both parts:** Stop PriestBot → **Setup & Tools → Update from ZIP...** →
+`PriestBot-v0.37.2-Lua51-syntax-hotfix.zip` → restart PriestBot →
+**Setup & Tools → Install / repair PriestBridge** → `/reload` in WoW. The last
+addon install step is essential; a PriestBot-only update leaves the older Lua
+file on disk. Check `/pb show` after reloading, then test under supervision.
+
+---
+
+# PriestBot v0.37.1 — PriestBridge Lua 200-Local Compiler Hotfix
+
+Fixes a **game-client addon load failure**:
+`Interface/AddOns/PriestBridge/PriestBridge.lua:1527: main function has more than 200 local variables`.
+The existing action-semantics event/binding counters and callbacks are now
+initialized in their own Lua function scope, avoiding the compiler's 200-local
+limit at the top level. All registered events, telemetry strips, loot filters,
+patrol coordinates, death alerts, and slash commands remain wired as before;
+there is **no change to the telemetry protocol** or bot rotation.
+
+**Fix/install:** Stop PriestBot → **Setup & Tools → Update from ZIP...** →
+`PriestBot-v0.37.1-PriestBridge-Lua-hotfix.zip` → restart PriestBot.
+Then use **Setup & Tools → Install / repair PriestBridge** to copy the corrected
+Lua addon to the WoW AddOns directory. In game, type `/reload`, verify the
+PriestBridge marker is visible (`/pb show`), and make sure the Lua error is gone
+before using live input. A Python-only ZIP update **does not fix an old Lua file
+already installed in WoW**. The previous v0.37.0 patrol stride and editable
+yardage settings are unchanged.
+
+---
+
+# PriestBot v0.37.0 — Long Patrol Strides and 360° Searches
+
+Patrol now follows a **travel → full 360° mob search → travel → search**
+rhythm along the recorded A ⇄ B trail. The default stride is **10 yards of
+actual observed walking**, not ten attempted W keypresses. The Setup & Tools
+patrol panel accepts **any positive numeric yardage**, including decimals
+such as 7.5 or 12.5, with 10 as the initial default. After the requested
+distance, PriestBot stops moving and runs its existing 12-sector camera/Tab
+search, then continues toward the next endpoint. At A or B, direction reverses
+as before. The standalone sector-search checkbox does not disable this required
+patrol scan.
+
+The old routine stopped to press Tab after nearly every short walking pulse.
+It now looks ahead as much as 8.5 yards along approximately straight sections
+and can hold W for up to 0.83 seconds per controlled movement, rechecking
+position and game focus between holds. Shorter movement/turn pulses are retained
+at bends and during off-route recovery; no straight-line shortcuts across sharp
+recorded bends are permitted. Combat, player death, loot, low health/mana,
+stale/blocked telemetry, obstruction and F9 emergency stop still take priority.
+The old time-based 360 survey remains as a fallback if a travel stride stalls.
+
+**Upgrade:** Stop the farmer → **Setup & Tools → Update from ZIP...** →
+`PriestBot-v0.37.0-long-stride-patrol.zip` → restart. Your recorded A ⇄ B
+route and all existing settings are preserved. Confirm **Enable patrol** and
+enter your desired stride distance (10 yards recommended), then test in dry-run and
+observe the activity log: `PATROL: walking ...`, followed after measured travel
+by `completed 10.0-yard patrol stride; 360-degree mob search`. When farming
+is active, do an attended test of the first A ⇄ B cycle to check actual
+heading and movement speed. v0.36.9 is the rollback version.
+
+No new PriestBridge addon protocol or dependencies are needed; v0.36.8+
+PriestBridge is compatible. The bot still cannot see or plan paths around
+unrecorded walls/rocks; a recorded sharp turn yields shorter safe movement.
+
+---
+
+# PriestBot v0.36.9 — Patrol Rejoin After Combat
+
+This release repairs the two-point patrol handoff after combat and looting.
+PriestBot anchors the initial A ⇄ B route from the first readable position
+*before* it chooses an offensive action. Starting at Point B establishes the
+B → A travel direction. If the first readable position arrives only after a
+pull, patrol can initialize from a recorded waypoint up to 40 yards away and
+walk back to it with the usual bounded, position-verified inputs. It never
+guesses where to walk on a missing, invalid, or wrong-map observation.
+
+When combat displaces the character, it now travels to the **nearest recorded
+route waypoint**, then resumes the existing direction along the trail. It no
+longer insists on returning to the last completed breadcrumb if a closer safe
+rejoin is available. Normal HP, mana, combat/aggro and obstacle checks are
+still enforced; this is not obstacle-aware navigation and may need a manual
+reset in complicated terrain.
+
+Finishing a verified in-range loot interaction immediately re-arms patrol;
+it does not start another full 360-degree sweep first. The activity log now
+reports **the exact reason** for `PATROL -> SEARCH` fallback and reports the
+initial anchor and intended direction. A temporary unreadable/stale position
+waits safely for up to eight seconds before patrol falls back to stationary
+search with the reason logged.
+
+**Upgrade:** Pause farming → **Setup & Tools → Update from ZIP...** → choose
+`PriestBot-v0.36.9-patrol-route-rejoin.zip` → restart. Record Start at A,
+walk to B, record End, and explicitly check **Enable patrol**. Start the
+farmer standing at B. In dry-run, check for a log like `PATROL: initial anchor
+established at waypoint ...; travel toward Point A after combat.` After a
+kill, it should rejoin the nearest route point and continue A ⇄ B.
+
+The PriestBridge position protocol and all Discord death-alert, combat,
+looting, visual UI and 35% Pain settings remain compatible with v0.36.8;
+no addon reinstall is required if that version is already installed. Keep
+v0.36.8 as a rollback option. Live obstacle/collision behavior still requires
+attended testing on the user's Windows WoW client.
+
+---
+
+# PriestBot v0.36.8 — Discord Death Alerts & Immediate Stop
+
+The farmer now **stops immediately when PriestBridge confirms that your
+character has died**, independently of whether phone alerts are enabled. It
+also sends an optional Discord webhook message so your iPhone can notify you
+through the Discord app. The death signal comes from a dedicated PriestBridge
+telemetry tile using `PLAYER_DEAD` and revival events; an unreadable or empty
+health bar alone is **not** treated as confirmed death.
+
+### Set up Discord notifications
+
+1. In your Discord server, create a private channel (e.g. `#priestbot-alerts`).
+2. Edit the channel → **Integrations → Webhooks → New Webhook → Copy Webhook URL**.
+   You may need the **Manage Webhooks** permission.
+3. In PriestBot's **Setup & Tools → Discord death alerts**, paste the URL,
+   enable **Notify my phone when a player death is confirmed**, and click
+   **Send test alert**. Ensure your iPhone's Discord app and that channel's
+   notifications are enabled.
+
+The webhook URL is a **secret**: anyone with it can post into the channel.
+PriestBot stores it in the local `config.json` (not encrypted), masks it in the
+app, does not place it in exported diagnostics, and does not log its value.
+Only HTTPS Discord webhook URLs are accepted. Alerts use a short-lived daemon
+thread and a five-second request timeout, so a Discord outage cannot stall the
+farming loop. No Discord account token, bot account, or extra dependency is needed.
+
+**Upgrade:** Stop farming, select **Setup & Tools → Update from ZIP...**, choose
+`PriestBot-v0.36.8-discord-death-alerts.zip`, and restart. **Install/repair
+PriestBridge and run `/reload` in WoW** to activate the new confirmed-death
+tile; the older addon cannot produce confirmed death notifications. Test in
+dry-run first, optionally use `/pb death` to inspect the death signal, then
+confirm the bot stops when your character dies. Existing config, patrol route,
+35% Shadow Word: Pain cutoff, other rotation logic and visual UI are unchanged.
+Keep v0.36.7 for rollback.
+
+**Limits:** This monitors death while the farmer is running and can read the
+visible PriestBridge telemetry. It cannot notify while the PC is asleep, the
+game is closed, or telemetry is fully obscured. An unknown death signal still
+uses the existing safety pause rather than sending a potentially false alert.
+
+---
+
+# PriestBot v0.36.7 — Persistent Patrol After Combat
+
+Recorded A ⇄ B patrol is now a persistent travel objective. When the initial
+360-degree enemy search finds a mob at Point B, PriestBot remembers Point B
+before engaging. Once combat and any configured looting finish, it returns
+to the recorded path and resumes toward Point A instead of restarting a
+complete 360-degree scan after every kill. It still probes for mobs along
+the route and performs occasional full-sector scans on the existing patrol
+survey timer.
+
+While recovering to a waypoint after combat displacement, PriestBot suppresses
+new patrol Tab probes until it reaches the recorded corridor. Existing health,
+mana, attacker-first, telemetry freshness, obstacle, and foreground-input
+safety checks are unchanged. If the route cannot be safely recovered, patrol
+pauses and the ordinary stationary search remains available.
+
+**Upgrade:** Pause farming, use **Setup & Tools → Update from ZIP...**, select
+`PriestBot-v0.36.7-persistent-patrol.zip`, and restart. Your saved patrol route,
+keybinds, loot whitelist, 35% Shadow Word: Pain threshold, and visual UI are
+preserved. Check `/pb patrolpos`, confirm patrol is enabled, and test the route
+in dry-run before enabling real key presses. The addon Lua protocol did not
+change; `/reload` is optional if you already have the v0.36.6 addon. Keep the
+v0.36.6 ZIP for rollback.
+
+---
+
+# PriestBot v0.36.6 — Shadow Word: Pain at 35% Target Health
+
+Shadow Word: Pain is now cast or retried only when the target is at **35% HP
+or higher** (previously 40%). The engine's existing aura, mana, GCD, and
+confirmed-cast protections still apply. An installed profile containing the
+previous 40% default (or the older 55% default) migrates automatically to
+35%; explicitly customized thresholds other than those old defaults remain
+unchanged. Spell rotations and UI styling are otherwise unchanged.
+
+**Upgrade:** Pause PriestBot, select **Setup & Tools → Update from ZIP...**, and
+choose `PriestBot-v0.36.6-pain-35-percent.zip`. Confirm the health cutoff in
+dry-run before enabling real key presses. v0.36.5 remains a rollback release.
+
+---
+
+# PriestBot v0.36.5 — Full-Fidelity Mockup Details
+
+This release adds the visual details from the approved PriestBot mockup:
+
+- An original, softly glowing halo emblem in the desktop header.
+- Green health cross, blue mana drop and golden target crosshair icons on the
+  telemetry cards, including matched percentage text colors.
+- Play, stop, verify and download glyphs inside all four safety-toolbar buttons.
+- Gold, keyboard-operable checkboxes with dark checkmarks, including the
+  Looting, Record & Review, and Setup & Tools tabs.
+- Custom rounded gold-selected navigation tabs with mouse, Left/Right and
+  Ctrl+Tab / Ctrl+Shift+Tab operation.
+- Decorative section icons for combat, preferences, session, looting, and the
+  activity log. Consistent custom card outlines and a gold footer.
+
+**Gameplay is unchanged.** The engine, navigation, loot-policy evaluation,
+PriestBridge Lua logic, recording/learning internals and emergency-stop
+mechanism are identical to v0.36.4. The custom controls call the original
+application functions and write the same Tk variables. No new package
+dependency is required (icons are drawn with the already-required Pillow).
+
+**Install:** Pause farming and use **Setup & Tools → Update from ZIP...** with
+`PriestBot-v0.36.5-mockup-fidelity.zip`. Restart in dry-run, inspect the four
+tabs, verify F6/F8/F9, and confirm addon telemetry before live input. Keep
+the v0.36.4 ZIP as rollback. As before, actual Windows pixel layout requires
+a screenshot review on the user's screen; tests run headlessly here.
+
+---
+
+# PriestBot v0.36.4 — Rounded Console Refinement
+
+This is a **visual-only refinement** of v0.36.3 to more closely match the
+approved mockup: softly rounded, outlined navy cards; gold-accented and red
+rounded primary action buttons; rounded Health, Mana, and Target bars; a
+rounded live-input switch; and rounded Farm and Activity Log sections.
+
+All core controls retain their original callbacks, hotkeys, safety rules,
+settings, addon interface and log behavior. No game logic or loot policy was
+changed. The UI uses Pillow, which is already in requirements.txt, and does
+not introduce a new package requirement.
+
+**Install:** Pause farming, open **Setup & Tools → Update from ZIP...**, and
+select `PriestBot-v0.36.4-rounded-ui.zip`. Confirm dry-run, addon telemetry,
+button actions and keyboard shortcuts before resuming live input. Keep the
+v0.36.3 release ZIP for rollback. The appearance still needs a live Windows
+visual check because the automated test machine has no graphics display.
+
+---
+
+# PriestBot v0.36.3 — Desktop Console Refresh
+
+This release changes **only the desktop UI**, preserving the working v0.36.2
+combat, navigation, looting, key binding, and addon protocol behavior.
+
+- Dark navy and warm gold native Tk/ttk styling without new dependencies.
+- Larger, always-visible Start/Pause, Emergency Stop, Verify Addon, and
+  Export Diagnostics controls. Real key presses still default OFF at launch.
+- Read-only Health, Mana and Target progress cards driven by the **same**
+  telemetry values as the original text display; all earlier aura, target,
+  mob and decision telemetry is still visible.
+- Farm settings organized into Combat Rotation, Farming Preferences and
+  Session. Looting, Record & Review, Setup & Tools retain their actions.
+- Scrollable settings tabs and a cleaner, height-limited activity log; Clear
+  log affects only the visible log, never saved diagnostics or recordings.
+
+**Install:** Pause the bot, use **Setup & Tools → Update from ZIP...**, and
+select PriestBot-v0.36.3-ui-refresh.zip. Your installed config, recorded
+demonstrations, calibration, keys and addon folder settings are preserved.
+No loot-policy reapplication is needed because the addon logic is unchanged.
+As usual, begin in dry-run and verify telemetry before enabling live input.
+
+**Testing:** UI wiring and inherited automated tests can run without WoW.
+Live Windows appearance and gameplay must still be checked on the user's
+machine. The v0.36.2 ZIP remains the rollback option.
+
+---
+
+# PriestBot v0.36.2 — Substring and Lua-Pattern Whitelists
+
+The **Looting → Always loot** whitelist now accepts four rule types, one per
+line, with the existing curated 27-item white-drop preset preserved:
+
+```text
+Felcloth
+item:12345
+contains:bag
+pattern:^Greater
+```
+
+- `Felcloth` matches **only** that item name, ignoring case.
+- `item:12345` matches only that item ID.
+- `contains:bag` matches any loot item with `bag` anywhere in its name,
+  ignoring case (e.g. `Green Leather Bag`). This is the simplest choice for
+  bag drops; it **does not** match `Backpack`, `Knapsack`, or `Sack`. Add
+  `contains:backpack`, `contains:knapsack`, and `contains:sack` separately if
+  those are desirable. These broader rules can also pick up unwanted items.
+- `pattern:^Greater` matches item names **starting with** `Greater`. This is
+  a case-sensitive **Lua 5.1 pattern**, *not* full Python/PCRE regular
+  expressions; modifiers such as `(?i)` are unsupported. Use `contains:` for
+  simple case-insensitive search. In particular `contains:bag` is **not**
+  written as `.*bag.*`.
+
+These rules override disabled white/gray quality checkboxes, but do not
+override the separate **money** and **quest** settings. If the addon cannot
+safely inspect loot (or encounters an invalid Lua pattern), selective looting
+blocks rather than skipping an unknown item. The desktop's optical whitelist
+fingerprint detects mismatches between your saved rules and the loaded addon.
+Spell rotation, combat movement and corpse targeting were not modified.
+
+**Upgrade from v0.36.1:** Keep your existing config and install this release
+through **Update from ZIP...**. Existing exact-name and item-ID whitelist
+entries remain intact. Edit the whitelist, click **Apply selected loot rules
+to WoW addon**, then type `/reload` in WoW. Disable WoW's native Auto Loot
+before testing. Verify an intended white item, an unwanted white item and a
+green item with F9 emergency stop ready. The new filtering rules have not
+been validated on a live WoW Forever session, so begin attended.
+
+---
+
+# PriestBot v0.36.1 — Curated White-Drop Preset
+
+**New curated whitelist:** 27 verified white/common Classic-era candidates
+are prefilled in the **Looting → Always loot these exact items** field:
+
+- **World-drop bags:** Large Brown/Blue/Green/Red Sack (10 slots), Large
+  Knapsack (12), Journeyman's Backpack (14).
+- **Cloth:** Wool, Silk, Mageweave, Runecloth and Felcloth.
+- **Spider crafting materials:** Spider's Silk, Thick Spider's Silk, Shadow
+  Silk and Ironweb Spider Silk.
+- **Elemental materials:** Elemental Fire/Earth/Water/Air, Heart of Fire,
+  Core of Earth, Globe of Water and Heart of the Wild.
+- **Other rare reagents:** Small Flame Sac, Large Venom Sac, Larval Acid and
+  Powerful Mojo.
+
+This is a curated **candidate** list based on rare drops and demand from
+crafting recipes, **not a live WoW Forever AH-price list**. Some items are
+only attractive at particular levels, phases, or server prices. Edit or clear
+the whitelist freely. A new **Add recommended white-drop items** button
+restores the preset without removing personal additions. Green items such as
+Traveler's Backpack, Black Pearl, Righteous Orb, and the four elemental
+Essences remain covered by the existing Green+ quality checkbox and are
+deliberately not duplicated in the white-drop preset.
+
+**Existing v0.36.0 installations:** The update merges the curated entries
+with any existing names/IDs **once**, preserving personal additions. It records
+the migration so a later manually cleared whitelist will **remain empty**.
+The filter's enabled/disabled flag and existing quality, money, quest,
+combat and corpse-interaction rules are unchanged. If the filter is already
+enabled, this new whitelist differs from the loaded addon: farming must pause
+until the new rules are applied and WoW is reloaded.
+
+**Install:** Pause PriestBot, update from `PriestBot-v0.36.1-curated-whites.zip`,
+open Looting and review/edit the new list. Click **Apply selected loot rules
+to WoW addon** and type `/reload` in game with native WoW Auto Loot disabled.
+For the first validation, check one named white reagent and one unwanted white
+corpse with F9 available. You can roll back to the saved v0.36.0 ZIP and
+reapply its addon policy if necessary.
+
+---
+
+# PriestBot v0.36.0 — Exact Item Whitelist
+
+**New opt-in whitelist:** The Looting tab now has a multi-line **Always loot
+these exact items** field. Enter one English item name (`Felcloth`,
+`Traveler's Backpack`) or numeric item ID (`item:12345` or `12345`) per line.
+Names match case-insensitively and IDs match the WoW item hyperlink. Whitelisted
+items are picked up **even if their gray/white quality box is unchecked**.
+The green-and-higher default, always-money setting, marked quest-item setting,
+and all existing combat and loot-corpse state-machine logic are unchanged.
+The whitelist starts **empty** and is active only with quality-based filtering.
+
+**Upgrade from v0.35.2:** Pause PriestBot; choose **Setup & Tools → Update from
+ZIP...** and select the new v0.36.0 archive. In **Looting**, keep your existing
+quality selections, type any exact item names or IDs, and click **Apply selected
+loot rules to WoW addon**. Keep WoW's built-in Auto Loot **OFF**. Then enter
+`/reload` in WoW. This installs the matching PriestBridge update. Reapply and
+reload **whenever editing or clearing the whitelist**; the filter deliberately
+pauses if WoW is running old rules. If you have only updated the desktop and not
+applied the addon update, the absence of the new whitelist signature pauses
+farming. The v0.35.2 ZIP remains a fallback; rolling back also requires
+reapplying its matching addon policy and `/reload`.
+
+**Safety and limits:** Exact names must match the English loot-window text;
+item IDs are more stable but require readable `GetLootSlotLink()` data. With an
+ID whitelist, unreadable links stop selective looting rather than risk skipping
+an ID-only match. Up to 100 valid entries. Four new display-only optical tiles
+verify a 16-bit fingerprint of the installed whitelist and require the current
+addon; they do not change any existing spell or loot telemetry pixels. No
+price-based or category matching yet. First live validation on WoW Forever is
+still required—test on one white whitelisted drop and one ordinary white drop
+with F9 available.
+
+---
+
+# PriestBot v0.35.2 — Selective Looting Safety Hotfix
+
+**v0.35.2 hotfix:** Loot-filter configuration mismatches and blocked loot
+windows now pause with no game inputs while waiting for a corrected live addon
+policy. The recovery coordinator no longer repeatedly sends `clear_target`.
+The existing successful selective-loot behavior and all combat logic remain
+unchanged. Install with **Update from ZIP**; the addon Lua code is unchanged
+apart from its display version label, so `/reload` is only needed if you have
+not already applied your desired loot policy to PriestBridge.
+
+**v0.35.1 hotfix:** PriestBridge now initializes its nameplate vision code in
+an isolated Lua function scope, avoiding WoW Lua 5.1's 200-active-local limit.
+This fixes the startup error at PriestBridge.lua:1596 seen in v0.35.0. No
+looting policy, keybind, or combat logic changed. Install with **Update from
+ZIP** and type `/reload` in WoW. The old v0.35.0 archive is superseded.
+
+**New opt-in Looting tab:** Six independent quality checkboxes (Gray, White,
+Green, Blue, Purple, Orange), plus **Always collect money** and **Always
+collect marked quest items**. Default selection is **Green and higher**; the
+quality filter itself starts **OFF**, so existing v0.34 farming and looting
+continue without behavioral changes.
+
+When enabled, the *PriestBridge addon* checks `GetLootSlotInfo()` on opening
+a corpse and collects matching slots with `LootSlot()` one at a time. It closes
+the window after all chosen items clear, leaving unwanted items on the corpse.
+This also filters manually opened loot windows. A quality that the client
+cannot read is **not** treated as low-value; the filter halts instead of
+silently skipping it. A full bag / unresolved chosen slot keeps the loot
+window open and stops autonomous farming for inspection.
+
+**Install, enable, and verify:**
+
+1. Stop PriestBot. Use **Update from ZIP...** and choose
+   `PriestBot-v0.35.0-selective-quality-looting.zip` without extracting.
+   It retains your existing `config.json`, keys, backups, and v0.34 behavior.
+2. In WoW, **turn OFF the built-in Auto Loot** setting. With the selective
+   addon enabled, do **not** use Shift's normal Auto Loot override to bypass
+   the filter. Do not enable a second selective looter such as XLoot at the
+   same time (conflicting rules).
+3. Open PriestBot's **Looting** tab, check **Enable quality-based filtering**,
+   select your desired colors (Green+ default), and press **Apply selected
+   loot rules to WoW addon**. Complete the addon installation (UAC if asked),
+   then type **`/reload`** in WoW. Changing checkboxes *only saves a local
+   profile* until you explicitly apply and reload.
+4. The existing **Farm → Auto-loot in-range corpses** checkbox controls
+   whether the bot uses `-` (Target Last Target) then `0` (Interact) after a
+   kill. Enable it for autonomous corpse interaction; keep it off if you
+   intend to click corpses manually and use only the addon quality filter.
+5. Dry-run first, then under supervision test a gray-only corpse (should
+   leave items), a green-containing corpse (should collect the green), and
+   a bag-full situation (should **stop**, not abandon chosen loot). Keep F9
+   ready. Coin/quest exceptions may still be collected from gray-only corpses.
+
+**Safety:** When filtering is enabled in PriestBot, it verifies the *live
+addon* status and its selected qualities/options before any farming action.
+If the addon was not reloaded, native Auto Loot remains ON, rules mismatch,
+or a selected item cannot clear, farming **stops**. The game addon quality
+filter never changes rotation, healing, steering, or target selection.
+When disabled, the previous native-Auto-Loot behavior is unchanged; turn
+WoW's Auto Loot back ON if you return to unfiltered v0.34-style looting.
+
+**Known limits:** First live WoW Forever validation is required: the item
+quality, event timing, and `LootSlot()` callbacks are derived from the WoW
+API and existing XLoot approach but have not been exercised on your game
+client. Missing or inaccessible loot information fails closed. Only the
+original two addon files ship in the ZIP for compatibility with your old
+updater; the installer updates one explicitly marked user-policy block in
+PriestBridge.lua and backs up the previous addon before replacement.
+
+---
+
+# PriestBot v0.34.0 — Autonomous In-Range Looting (Release 3A)
+
+**What changed:** Optional keyboard-only corpse looting, using the manually
+verified WoW Forever bindings: **Target Last Target = main hyphen (`-`)** and
+**Interact With Target = `0`**. On an engaged target disappearing, PriestBot
+pauses target search, retargets the last target, and **requires the addon to
+confirm that it is DEAD** before pressing Interact. The existing WoW Auto Loot
+setting takes the items. It then resumes normal farming.
+
+New PriestBridge telemetry uses three persistent optical counters for
+`LOOT_OPENED`/`LOOT_READY`, `LOOT_SLOT_CLEARED`, and `LOOT_CLOSED`. These can
+confirm a loot window that opens and closes too quickly for the original
+demonstration recorder's multiplexed semantic events. **Slot cleared** is
+native game evidence, not proof of a bag inventory delta.
+
+**Safety:** Disabled until you opt in. The bot never interacts with a living
+last target, never walks blindly toward an out-of-range corpse, never begins
+looting with confirmed attackers, and never pursues a corpse beyond a short
+12-second budget. Two unsuccessful in-range Interact keypresses maximum;
+missing/unknown corpse or loot telemetry abandons looting safely. F9 and
+foreground checks continue to apply. Healing takes priority.
+
+**Installation and live test:**
+
+1. Stop PriestBot, then use **Update from ZIP...** and select the complete
+   `PriestBot-v0.34.0-in-range-autoloot.zip` without extracting it. Allow the
+   included **PriestBridge v0.34.0** addon to install, and `/reload` in WoW.
+2. Confirm **Auto Loot** is enabled in WoW. In PriestBot's **Spell key
+   bindings**, check **Target Last Target = `-`** and **Interact With Target =
+   `0`**; migration will preserve any pre-existing conflicting spell binding
+   instead of overwriting it, so verify both before enabling the feature.
+3. Enable the **Auto-loot in-range corpses** checkbox on the Farm tab. Start
+   with **DRY RUN** and verify `WOULD last_target` after the kill. Because
+   dry-run does not press the key, it cannot retarget the corpse or produce
+   native loot-window events by itself. Then test one nearby melee kill
+   under close supervision with F9 ready.
+4. Expected live log: `DO last_target` → target exists and dead →
+   `DO loot_interact` → `LOOT COMPLETE: opened, slot(s) cleared and closed`.
+   A corpse out of range should instead report `LOOT SKIPPED: no window
+   opened; corpse may be out of range` and resume searching. No blind walking.
+
+**Limitations:** This release deliberately does not approach distant corpses,
+loot multiple corpses from one pull, or infer success from an Interact keypress.
+Client-specific addon event delivery and key behavior have not been verified
+on the user's live Windows client. The tests simulate the optical telemetry,
+state machine, timers, and safety paths; manually verify in-game before relying
+on looting. Use only on servers permitting automation.
+
+---
+
+# PriestBot v0.33.10 — Fix Repeated "Target Not in Front" Jiggle
+
+The reported live sequence (`DO mind_blast` → `facing` → 63–153 ms
+`Adaptive steering` → `Vision facing probe` → another failed Mind Blast)
+never entered the older 180-degree sweep: that sweep required a **missing**
+selected nameplate. A visible nameplate can still lie behind the player when
+the camera and character body face different directions.
+
+**New behavior after a game-confirmed `facing` error:**
+
+1. Use fresh PriestBridge **player-world facing** to turn the character
+   **180° right first**, even if the target's nameplate remains visible.
+2. Measure each turn pulse against the next world-facing sample. Complete the
+   180-degree arc **before** retrying the offensive spell.
+3. If the next spell again fails for facing, resume the same widening sweep:
+   right 10°, left 20°, right 30°, left 40°, then larger alternating arcs.
+4. Pause the 13s no-damage watchdog **while actually turning**; preserve the
+   separate 120s per-target emergency cap. Spell-success telemetry cancels the
+   sweep. Missing/stale facing telemetry stops safely rather than blind-spinning.
+
+**Install:** PriestBot → **Update from ZIP...** → select v0.33.10 without
+extracting. Restart, `/reload` in WoW if prompted to update PriestBridge.
+Validate in **Dry Run**, then a single closely supervised pull with F9 ready.
+
+**Live validation:** Face away from a targeted mob (keeping its nameplate
+visible if the camera allows). Make Mind Blast produce a new `facing` event.
+Expect `Widening facing-error sweep 1/12: turn_right, 0/180 degrees`, then
+additional measured **right** turns until the 180° checkpoint before another
+`DO mind_blast`. If the spell still reports `facing`, expect arc **2/12** and
+later alternating right/left arcs; no repeating `Vision facing probe` jiggle.
+If turns do not change player-facing telemetry, inspect the **Turn left** and
+**Turn right** bindings and use `/pb patrolpos` to check the addon readings.
+
+**Testing:** Simulated engine and full offline regression suite; the exact
+character rotation and game response still need supervised live validation.
+
+---
+
+# PriestBot v0.33.9 — Explicit Stop Wand → Wait → Shield → Heal → Wand
+
+**Important clarification:** v0.33.8 already performed the full GCD wait
+**before** attempting Shield, not afterward. Its `DO stop_wand` reason was
+misleadingly worded. v0.33.9 makes the order explicit in each action's
+diagnostic wording and adds a regression test of the whole sequence.
+
+With **Stop Wand before Heal** enabled and a working `/stopcasting` macro:
+
+1. `DEFENSE STEP 1/5`: issue **Stop Wand** and stop pending offense/movement.
+2. `DEFENSE WAIT STEP 2/5`: hold all input until **at least 1.5s + margin**
+   has elapsed after Stop Wand, and longer if game GCD telemetry says active.
+3. `DEFENSE STEP 3/5`: attempt **Power Word: Shield** when eligible.
+4. `DEFENSE STEP 4/5`: wait for Shield's own GCD, then attempt **Heal**.
+5. `DEFENSE STEP 5/5`: after Heal completion and spell/GCD readiness, **resume
+   Wand** against the existing selected target.
+
+If Shield is already visibly active, the recent successful Shield is within
+the 15-second Weakened Soul lockout, or Shield is disabled/unaffordable, the
+existing safe Heal fallback applies. A Shield **keypress** is not proof its
+absorb landed: use the addon cast/aura events for validation. No cast cooldown
+or input timing was shortened in this release.
+
+**Validation:** During a supervised low-HP pull watch the full sequence,
+confirm Shield does not appear before `DEFENSE WAIT` expires, and confirm
+Wand restarts once Heal finishes. Leave the F9 emergency stop available.
+
+---
+
+# PriestBot v0.33.8 — Behind-First Sweep + Jump Recovery + Faster Camera Survey
+
+**Offline-tested, not live-tested in WoW Forever.** In PriestBot choose **Update
+from ZIP**, select the v0.33.8 ZIP **without extracting it**, restart the app,
+then type `/reload` in WoW. Start with **Dry Run**, then supervise live tests
+on flat terrain. Keep F9 available as an emergency stop.
+
+## What's changed
+
+- **Selected target behind you:** After an out-of-view grace period, try a
+  **measured 180-degree right turn first**. If still not visible, search in
+  alternating, increasingly broad right/left arcs: right 10°, left 20°,
+  right 30°, left 40°, etc., covering a full 360-degree field. Each turn is
+  issued in short pulses and checked against fresh PriestBridge world-facing
+  telemetry; reacquiring the selected nameplate cancels the search immediately.
+- **Attacker recovery:** After four unsuccessful Tab probes (or repeated
+  unchanged targeting), the same behind-first, widening **in-place** sweep
+  looks for an attacker. At each measured arc checkpoint, the bot presses Tab
+  and checks whether the new target is actually attacking. It never starts
+  damaging an unverified mob merely because Tab selected it. The default
+  bounded recovery window is now **85s** (old installed default migrated from
+  35s), then it safely stops if no attacker can be verified.
+- **Stalled walk toward a selected mob:** While continuously moving forward
+  with a centered, verified nameplate and a confirmed out-of-range spell,
+  fresh world-position samples detect ~1.8s with no measured progress. The
+  bot releases W/both mouse buttons, then tries **up to six short W+Jump
+  hops**, verifying position after each. On progress it resumes its normal
+  range-guided approach; after six ineffective jumps it stops. Unreadable
+  position, lost vision, changed targets, low health and an in-range spell
+  still interrupt or block movement. This is obstacle recovery, **not** pathfinding.
+- **Camera-only empty-mob survey:** The no-target sequence now uses a short
+  **camera pan → Tab → camera pan → Tab** cadence. Pan/Tab settle times default
+  to 0.20s/0.24s (in addition to physical input duration and scan time),
+  rather than the generic 1.7s action delay. Only this camera-only survey
+  receives the fast cadence; combat spell/GCD timing is unchanged. The full
+  12-sector survey, respawn retry and patrol rescan remain enabled as before.
+
+## Validate these current and previously released changes
+
+1. **v0.33.8: target behind you.** Select an out-of-range mob directly behind
+   your character. Watch `Widening selected-target sweep 1/12` begin with
+   `turn_right` and an approximately 180° turn, then smaller alternating arcs
+   if the selected nameplate is still absent. It must never walk blindly and
+   should switch to adaptive centering once the target becomes visible.
+2. **v0.33.8: blocked approach.** On safe, flat ground, approach an out-of-range
+   target while blocked by a small step/obstacle. After position fails to
+   advance, expect `Released ...: approach stalled`, then at most six
+   `DO approach_jump` actions. Verify jumping stops as soon as forward progress
+   or valid spell range returns. Test with unreliable `/pb patrolpos` telemetry:
+   it must release movement, **not** jump blindly.
+3. **v0.33.8: camera-only no-target search.** In an empty area with sector
+   search on, confirm the log alternates `DO camera_pan_right` →
+   `DO next_target` rapidly. The character should stay still until a target
+   is selected. The survey should resume after its 12/12 scan and configured
+   respawn wait, or hand control back to an enabled patrol.
+4. **v0.33.7/8: attacker-first targeting.** While one enemy is actually
+   attacking, Tab onto an unrelated mob. Confirm **no offensive pull** on the
+   unrelated mob. After four failed Tab probes, look for the new 180-first
+   `AGGRO RECOVER` sweep and checkpoint Tabs. If threat/selection cannot be
+   verified, expect a visible bounded stop, not a silent hang.
+5. **v0.33.7: estimated Shield vs. Weakened Soul.** With Shield visibly
+   consumed and an earlier successful Shield **over 15 seconds** ago, a
+   low-HP Heal trigger should attempt `DO shield` before `DO heal` even if
+   telemetry says the old Shield aura is only `estimated`. Within 15s of a
+   confirmed Shield cast, expect a logged likely-Weakened-Soul explanation.
+   Direct `shield_aura=present` remains authoritative.
+6. **v0.33.6/4: Shield → Heal → Wand.** With the `Stop Wand before Heal`
+   checkbox **enabled** and Shift+6 bound to a working `/stopcasting` macro,
+   test `DO stop_wand` → a full `DEFENSE WAIT` (GCD) → `DO shield` → `DO heal`.
+   Confirm Wand resumes after actual Heal completion. In-game spell events
+   are needed: `DO` means a key was sent, not that the spell landed.
+7. **v0.33.4/2: opener and Pain.** Check `Mind Blast` → `Shadow Word: Pain`
+   if absent and target HP **above 40%** → Wand after GCD. Below 40%, Pain
+   should be skipped. After any Heal, Wand should restart, without unnecessary
+   repeated Shoot presses.
+8. **v0.33.6/5/2: walked two-point patrol.** Record Start and End, then watch
+   Start → End → Start indefinitely. Deliberately walk a safe distance off the
+   course: the bot should return to its last reached waypoint before resuming
+   and may make up to six W+Jump hops if blocked. During quiet patrol it
+   should repeat a full mob survey at its configured interval, without losing
+   the recorded path. The return leg is **not terrain-aware pathfinding**.
+9. **v0.33.5: fine alignment.** On a slightly off-center selected target,
+   check that repeated left/right center crossings yield shorter adaptive
+   motor pulses (as small as 25ms), instead of indefinite overshoot.
+
+**Tests:** 937 passed, 4 skipped before version metadata bump; final full
+suite is rerun when packaging. All tests simulate telemetry and inputs; the
+actual WoW client, camera response and obstacle geometry remain unverified.
+
+---
+
+# PriestBot v0.33.7 — Attacker Recovery + Estimated Shield Safety
+
+**Offline-tested, not live-tested in WoW Forever.** Install using **Update
+from ZIP** (do not extract), restart PriestBot, and type `/reload` in WoW.
+Keep F9 available and supervise the first combat and target-selection runs.
+
+## Attacker-first targeting no longer pauses indefinitely
+
+- When Tab does not change the selected mob after two seconds, the bot now
+  clears that unverified selection and tries Tab again. It still refuses to
+  cast offense at a mob it cannot verify is attacking the player.
+- After four unverified Tab probes, the bot retries after a short cooldown.
+  With foreground movement enabled and fresh PriestBridge facing telemetry,
+  it may rotate the character **in place** to inspect up to twelve additional
+  sectors. It does not walk or pull a different enemy blindly, and stops
+  turning if fresh telemetry does not show a real heading change.
+- If an attacking mob remains unidentifiable for 35 seconds, PriestBot stops
+  with an explicit `AGGRO STOPPED` reason instead of silently hanging or
+  attacking an unverified mob. This is a bound, **not** guaranteed automatic
+  identification of an off-screen or unselectable attacker.
+- New tuning: `aggro_search_timeout_s` and `aggro_retry_pause_s` in config.
+
+## Emergency Shield before Heal
+
+- An **estimated** Shield aura is no longer considered proof that its absorb
+  survives. If HP is below the Heal threshold and the 15-second Weakened Soul
+  lockout has elapsed, PriestBot may try a fresh Shield even when PriestBridge
+  still reports the earlier cast as `estimated`.
+- If Shield was successfully cast within the last 15 seconds, the emergency
+  branch proceeds to Heal and explains the likely Weakened Soul restriction;
+  it does not waste time spamming a locked-out Shield.
+- Outside low-health emergencies, the conservative successful-cast duration
+  estimate still suppresses unnecessary Shield refreshing when direct aura
+  reads are restricted. The existing hard wand-stop/full-GCD wait remains.
+
+## Verification checklist
+
+1. While one mob is attacking you, Tab onto another. Watch for
+   `AGGRO RECOVER` / `AGGRO RETRY`, and ensure there is no fresh offensive
+   cast against an unverified target. If the attacker cannot be identified,
+   expect a bounded stop, not guaranteed reacquisition.
+2. While Shield is no longer visibly protecting you, test a low-HP Heal
+   trigger more than 15 seconds after the prior successful Shield. Verify
+   `DO shield` before `DO heal`. Within the 15-second lockout, expect
+   immediate Heal with an explicit lockout explanation.
+3. Verify the existing `DO stop_wand` -> full `DEFENSE WAIT` -> Shield/Heal
+   handoff, and confirm Wand resumes once healed. Generic `failed` addon
+   events still cannot reveal the exact spell failure cause.
+
+**Tests:** 930 passed, 4 skipped (Python simulation tests, not a live game
+test). Existing 360-degree selected-target sweep, 12-sector repeat search,
+two-point patrol and NPC-style waypoint recovery are unchanged.
+
+---
+
+# PriestBot v0.33.6 — Continuous Patrol/Search + 360° Facing + Shield Handoff
+
+**Offline-tested, not live-tested in WoW Forever.** Install using **Update
+from ZIP** (do not extract), restart PriestBot, and type `/reload` in WoW.
+Keep F9 available and supervise the first runs on flat, safe terrain.
+
+## Continuous search and patrol behavior
+
+- Added `priestbot/behavior.py`, a small deterministic coordinator for
+  `SEARCH`, `SURVEY`, `PATROL`, `RETURN`, `COMBAT`, `REST`, and `PAUSED`.
+  All changes appear in the activity log as `STATE previous -> current`.
+- After twelve empty survey sectors, a valid enabled patrol resumes its
+  recorded Start/End route. While traveling, existing Tab probes continue
+  after bounded movement steps, and a **new full sector survey is scheduled
+  every 75 seconds** (configurable in `config.json`).
+- When no patrol is enabled, an empty sweep still waits the configured 20s
+  respawn cooldown before restarting Tab searches; it never hangs at 12/12.
+  If patrol navigation is unreadable or permanently blocked, movement stops
+  but **stationary target searches restart after a short cooldown**. No
+  blind pathfinding or unsafe patrol reset is introduced.
+- The existing combat rotation is still authoritative: acquiring a selected
+  target interrupts patrol; the last reached ping-pong waypoint survives
+  combat. **Automatic looting is not in this release** (planned separately).
+
+## Widening search for a selected target behind you
+
+- When a selected living mob has a range/facing problem but its highlighted
+  nameplate remains off-screen beyond the vision grace period, PriestBot now
+  turns in place through expanding, alternating right/left arcs. The arcs
+  cover 360 degrees around the initial heading, including behind the player.
+- The sweep measures actual character-facing changes from PriestBridge
+  position telemetry. It cannot walk blindly; it pauses/skips if position
+  data are unreadable or frozen. The complete search is limited to 30 pulses
+  and 40 seconds; when the nameplate reappears, normal fine alignment resumes.
+- This is separate from the 12-sector camera survey used **without** a
+  selected target, and it does not modify the 25ms overshoot damping.
+
+## Shield -> Heal: stop wand, then wait a full GCD
+
+- When HP reaches the Heal threshold, pending offense/approach is cancelled.
+  With **Stop Wand before Heal** enabled and its in-game `/stopcasting` macro
+  correctly bound, active wanding is interrupted before defensive spells.
+- After issuing that macro, the bot now blocks all offensive input and waits
+  **at least one complete 1.5s GCD plus a 150ms margin**, starting from the
+  stop action, and continues waiting if the game still reports an active GCD.
+  Only then will it try Shield, followed by Heal under the existing
+  success/aura/retry rules. This is more conservative than trusting the
+  initial wand activation's old cooldown estimate.
+- **Important:** Stop Wand before Heal remains opt-in because the default
+  Shift+6 binding requires a user-created `/stopcasting` macro. The program
+  logs a `WAND WARNING` at startup when playing a wand rotation with this
+  checkbox off. Without the bound macro, it cannot guarantee a hard stop.
+
+## Live verification checklist
+
+1. Confirm a recorded Start/End patrol is enabled. Watch `STATE SURVEY ->
+   PATROL`, `PATROL` Tab probes, and a later `STATE PATROL -> SURVEY` rescan.
+2. With a selected out-of-range target behind you, watch `Widening
+   selected-target sweep 1/5...5/5` and verify it stops turning as soon as
+   the selected marker is seen. No blind W movement should occur.
+3. Confirm **Stop Wand before Heal** is enabled, Shift+6 activates a working
+   `/stopcasting` macro, and **Use Shield** is on. At low HP, verify the
+   sequence `DO stop_wand` -> `DEFENSE WAIT` -> `DO shield` -> `DO heal`.
+   Combat logs still require in-game validation; an issued macro does not
+   prove a game event succeeded.
+
+---
+
+# PriestBot v0.33.5 — Fine Steering + NPC-Style Patrol Recovery
+
+**Offline-tested, not live-tested in WoW Forever.** Update through **Update
+from ZIP** (do not extract), then `/reload` in WoW. Supervise navigation on
+flat open ground and keep the F9 emergency stop available.
+
+## Smoother right–left–right target alignment
+
+- The selected-nameplate steering loop now remembers successive crossings of
+  the screen center. On each right/left overshoot, its next pulse receives
+  additional damping (rather than only damping the latest crossing).
+- A measured fast turn updates the response-speed estimate; previously fast
+  overshoots above the old calibration ceiling were ignored.
+- Ordinary initial turns and walking still have a **50ms minimum**; after
+  overshooting, the steering motor can make **25ms** fine corrections. This
+  applies only to selected-target vision steering, not to patrol or W steps.
+- Movement-key holds now disable PyDirectInput's extra **100ms automatic
+  post-key pause**, so the requested 25ms correction is actually short on
+  Windows. The motor still checks window focus, F9 and key release.
+- Crossing history resets when the target is centered, the marker is lost, or
+  a new mob is selected. The existing no-progress and turn-count stops remain.
+
+## NPC-style two-point patrol leash
+
+- On the automatically recorded **Start → End → Start** trail, PriestBot now
+  remembers which waypoint it last reached, including while fighting a mob.
+  If pulled more than **3.5 yards off the current trail leg**, it turns and
+  walks **back to that last reached waypoint**, then resumes toward the
+  original next point. It does **not** jump to a nearest future waypoint.
+- There is **no arbitrary maximum distance** for returning to that last point
+  while readable, fresh coordinates, map and character heading remain valid.
+  Returns use short checked turns/W holds, not a long blind key hold.
+- If three consecutive walking attempts make negligible progress, the bot
+  makes a burst of **three short W+Jump hops** (Space by default). At most
+  **six hops** are allowed per waypoint/recovery episode; if the obstruction
+  persists, patrol pauses. Jump uses the user-configured **Demo Jump** key
+  and the normal Forward key; both keys are released on interruption.
+- Returning from far away is a **direct heading toward the recorded last
+  waypoint**, not obstacle-aware pathfinding. Jumping cannot resolve cliffs,
+  ravines, walls or dangerous terrain. If first starting the worker far from
+  all recorded waypoints, no last reached point is known and it still pauses.
+  Legacy manually closed patrol loops keep their previous stop/reset behavior.
+
+**Supervised test:** select an out-of-range mob slightly left/right of center;
+watch for `Adaptive steering ... overshoots=1`, `overshoots=2`, and smaller
+millisecond durations. For patrol, start on your recorded trail, walk the bot
+into a harmless off-trail position, and watch for `PATROL RECOVERY` and
+`PATROL RECOVERED`. Only test obstacle jumps in a safe flat area.
+
+All v0.33.4 Mind Blast → Pain → Wand and Shield → Heal → Wand protections are
+retained; this release makes no changes to the spell rotation.
+
+---
+
+# PriestBot v0.33.4 — Mind Blast / Shield / Heal / Wand Recovery
+
+**v0.33.3 regression hotfix.** Not tested in the actual WoW Forever client.
+Upgrade using **Update from ZIP** without extracting, then type `/reload` in
+game. Keep F9 available; begin with DRY RUN and a supervised, safe pull.
+
+## Corrected combat flow
+
+- **Mind Blast → Shadow Word: Pain → Wand:** issuing an opener commits the
+  currently selected target for that pull. Merely entering combat no longer
+  makes PriestBot abandon that target. If selected-target threat is restricted,
+  the bot may continue fighting the *same* already-engaged mob, but never
+  grant that exception to a new Tab target. Pain is still omitted below the
+  configured 40% target-HP threshold.
+- **Attacker-first when evidence supports it:** one visible mob explicitly
+  attacking you while your selected mob is explicitly *not* attacking, or two
+  or more visible attackers, still triggers defensive target priority. The
+  bounded Tab search from v0.33.3 remains. Threat count and selected-target
+  status are not guaranteed on every client; `unknown` is not proof that a
+  different mob is attacking. This is not perfect multi-mob identification.
+- **Shield → Heal → Wand:** the normal GCD-protected Shield-before-Heal decision
+  is unchanged when **Use Shield** is enabled. Once Heal completes and HP is
+  above the Heal threshold, the bot can resume Pain (if missing and eligible)
+  or wand. An independently observed Heal start/end can now release the old
+  6.5-second fallback *after a minimum plausible cast duration*, even if the
+  spell-success event was lost. An early/interrupted cast does not count as a
+  successful Heal; low HP continues to prioritize defense.
+- **Visible warnings:** the activity log now reports an attacker-search pause
+  (instead of going silent after Mind Blast) and warns on startup when
+  **Use Shield** is OFF while **Use Heal** is ON. A disabled checkbox remains
+  disabled by design; this update does not override your saved settings.
+
+## Quick live check
+
+1. Check **Use Shield**, the Power Word: Shield keybind/self-cast macro, and
+   **Stop Wand before Heal** if you have a working `/stopcasting` binding.
+2. On a harmless test target, confirm `DO mind_blast` → `DO pain` (if target
+   >= 40% HP and aura missing) → `DO wand` after the spell GCD.
+3. With HP below the configured Heal threshold, check for `DO shield` before
+   `DO heal`, assuming Shield is enabled, absent and eligible (including mana
+   and Weakened Soul restrictions). Inspect `DO heal`'s **Shield skipped:**
+   explanation if it does not attempt protection.
+4. After healing above that threshold, look for a new `DO wand` (or Pain
+   first when eligible), not a prolonged unexplained pause. If a specific mob
+   is targeting you, `/pb attacker` displays the available read-only signals.
+
+The two-point recorded ping-pong patrol is unchanged. This fixes the combat
+regressions; **automatic off-trail recovery** and the alternating left/right
+target-facing sweep are not included.
+
+---
+
+# PriestBot v0.33.3 — Strict Attacker-First Targeting
+
+**Offline-tested only; not yet validated in a live WoW Forever client.**
+Upgrade through **Update from ZIP**, then `/reload` in WoW so the new
+PriestBridge diagnostics load. Keep the **F9 emergency stop** available.
+
+## What changed
+
+- **No offensive casts or attack movement on a target not verified as attacking
+  you during known combat.** A selected mob confirmed to be attacking you
+  resumes the normal combat rotation. An unengaged target cannot receive Mind
+  Blast, Shadow Word: Pain, wand, Smite, or a new approach just because Tab
+  selected it while another mob is attacking you.
+- **One Tab probe at a time:** a Tab must produce a new target generation before
+  another is sent. If Tab leaves the same target selected for two seconds, the
+  engine pauses attack input rather than repeatedly pressing Tab. It checks at
+  most four confirmed target changes per attacker-search episode. If none
+  proves to be attacking, it pauses for manual selection. If threat telemetry
+  becomes unknown, offensive input is blocked; no guessing.
+- **Stall timeout no longer treats an intentional attacker search as a stalled
+  damage rotation.** Defensive Shield-before-Heal and Heal keep their existing
+  priority at low health, even if an attacker hasn't been identified.
+- New in-game command: **`/pb attacker`**, showing the selected target's
+  attacker status, whether it targets the player, the player's threat state,
+  and the count of *visible* mobs attacking. `unknown` means the client would
+  not provide a readable value, and it must not be interpreted as safe.
+
+## Installation and supervised validation
+
+1. In PriestBot, choose **Update from ZIP** and select the v0.33.3 release
+   **without extracting it**. The updater preserves installed configuration,
+   keys, and learning sessions.
+2. Type `/reload` in WoW, then `/pb attacker` while targeting a harmless mob
+   and again while that mob actually attacks you. Record the four diagnostic
+   fields. Threat/target-of-target may be unavailable on your specific client.
+3. Run **DRY RUN** and then a supervised test in a safe area. Watch for
+   `AGGRO PAUSED`, `AGGRO: waiting`, and `Known combat: searching` messages.
+   If an attacker is behind the camera or cannot be reached by Tab, select it
+   manually before the bot can continue attacking.
+
+This is a defensive target filter, **not** a guaranteed way to find a hostile
+mob outside the nameplate/Tab range. The existing F10→F11 auto-recorded
+two-point patrol, 40% Shadow Word: Pain cutoff, and wand-GCD Shield/Heal
+sequence are unchanged. The alternating left/right facing scan is still
+not included.
+
+---
+
+# PriestBot v0.33.2 — Two-Point Recorded Patrol + Combat Safety
+
+**Not yet tested in the actual WoW Forever client.** Supervise live input and
+keep F9 available. This release upgrades v0.33.1 without deleting local data.
+
+## Record Start → End, then patrol back and forth
+
+1. Update using the desktop app's **Update from ZIP** (do not extract ZIP),
+   then `/reload` in WoW. Check that `/pb patrolpos` displays X/Y, map and facing.
+2. Pause PriestBot. In **Setup & Tools**, leave patrol disabled. Stand at the
+   start and press **F10** once: this marks **Start** and starts recording.
+3. Walk naturally to the endpoint while facing along your path. Intermediate
+   coordinates are captured automatically; **you do not click waypoints**.
+   Include a gentle bend rather than a perfectly straight line so the
+   relative world-axis/character-heading calibration can be verified.
+4. At the endpoint, press **F11** to mark **End** and save. The route must stay
+   on one map with readable, continuous coordinates. If the recorder rejects
+   a gap, bad calibration, or lost telemetry, choose Start again and re-walk.
+5. Enable Experimental movement, selected-nameplate vision, foreground addon
+   telemetry, and patrol. Patrol is still OFF by default. Start in **DRY RUN**.
+   When safe, test supervised live movement on flat, obstacle-free ground.
+6. After an unsuccessful target scan, the bot follows the recorded trail
+   **Start → End → Start → End** indefinitely while it remains running.
+   Combat interrupts patrol. It may resume only near a recorded sample.
+
+There is **no 25-yard maximum radius** for the new two-point trail. Frequent
+position checks, short movements, maximum 5-yard recording gaps, corridor
+deviation and no-progress stops remain. Extremely long recordings have a
+30,000-sample storage cap. Map changes, teleports, and blocked paths are not
+supported. This is **trail replay, not obstacle avoidance**.
+
+## Combat priorities updated
+
+- When an existing mob is attacking you, an unengaged Tab target is skipped;
+  PriestBot uses a new opt-in-safe PriestBridge selected-target threat flag
+  to search up to eight Tab candidates for a confirmed attacker. If evidence
+  is unavailable or no attacker is found, it stops instead of pulling blindly.
+- Missing Shadow Word: Pain is attempted at **40% target HP or above** (previous
+  default: strictly above 55%). A present/estimated debuff is not recast.
+  Installed configs with the old 55% default migrate to 40%; custom thresholds
+  are retained.
+- Wand startup now reserves a 1.5-second estimated GCD even when the optional
+  live GCD flag reports ready. Low-health Shield no longer falls through to
+  Heal merely because the stop-wand settle time has not expired.
+- PriestBridge now distinguishes a visible **spell not ready/cooldown** error
+  from an anonymous generic failure. A rejected Shield waits for another GCD
+  window before its one bounded retry. Unconfirmed casts are not counted as
+  successful protection, and low-HP emergency fallback remains finite.
+
+The earlier alternating left/right target-facing sweep is **not** included in
+this release; it remains a separate future improvement.
+
+---
+
+# PriestBot v0.33.1 — Recorded Patrol + Verified Shield-before-Heal
+
+This update includes all v0.32.0 features, plus a manually walked, position-validated
+patrol loop. **NOT live-tested on WoW Forever.** Do not use unsupervised.
+
+## Recording the route
+
+1. Update from ZIP and `/reload` WoW. Confirm `/pb patrolpos` reports a readable
+   player X, Y, map and facing. If it says UNKNOWN, patrol is unavailable.
+2. In **Setup & Tools**, leave Patrol OFF. Pause the worker, go to an outdoor,
+   flat and obstacle-free farming area, and walk to your route's first waypoint.
+3. Press **F10** while standing there, and again after walking forward to each
+   subsequent waypoint. Record at least 3 different points; space them 2–14 yards
+   apart, all within 24.5 yards of the first. Avoid strafing and backwards walking.
+4. Complete the same loop *manually*, returning within 2 yards of the first
+   waypoint, then press **F11**. The addon-derived heading and your actual
+   movements must agree closely enough to calibrate direction. If rejected,
+   adjust the route and try again; no blind calibration is permitted.
+5. Enable Experimental approach, selected-nameplate vision, camera/sector search,
+   **Skip mobs tagged by others**, and **Patrol**. Patrol remains OFF by default;
+   the full loop saves in `config.json`, preserved by the updater.
+6. Start DRY RUN before any supervised live input. F9 emergency stop.
+
+## Control and safety
+
+- PriestBridge emits checksummed world X/Y coordinates in yards, map instance ID,
+  character facing and a refresh counter. Only a readable, current signal enables
+  patrol. Old addons, combat-restricted/instance coordinates and unknown maps
+  prevent patrol movement. The new status row is y108 (normal) or y52 (compact).
+- Patrol begins **after an unsuccessful camera/Tab sweep**, not immediately upon
+  leaving combat. Every 0.05–0.33-second walking/turning pulse is followed by
+  another Tab acquisition check. A selected enemy must be alive AND definitely
+  not tagged by another player before the usual vision/range approach begins.
+- A hard 25-yard starting-point radius applies. Route points are limited to 24.5
+  yards, and movement is limited to shorter projected steps. Patrol stops moving
+  when readings stop changing, the map changes, a waypoint cannot be reached,
+  the character drifts too far from the recorded loop, or the movement makes
+  insufficient progress. The bot remains awake for health/target checks.
+- Patrol uses **recorded** waypoints, never generates shortcuts or new terrain
+  paths. It is not obstacle-aware and does not guarantee no falls, pulls or deaths.
+  Do not use around cliffs, water, hostile clusters or other players.
+- All combat, Shield→Heal/GCD logic, Well Fed maintenance, camera search,
+  target vision, learning/demo recordings, and F9 are retained.
+
+## Shield before every low-HP Heal — verified and GCD-aware (v0.33.1)
+
+When HP is below the configured Heal threshold, the engine attempts Power Word:
+Shield **before** Heal if **Use Shield** is enabled, there is no active or
+estimated Shield, the recent-confirmed Shield/Weakened Soul lockout has elapsed,
+and enough mana is reserved. The engine stops wanding first when the user-bound stop-wand macro is enabled,
+then checks the readable game GCD (or conservative 1.5s fallback), and attempts
+Shield regardless of attacker count. An attempted Shield keypress is not proof
+of protection. If the addon cannot confirm the aura or a successful Shield cast,
+PriestBot makes at most ONE more GCD-safe Shield attempt while HP remains above
+30%. Then it proceeds to Heal rather than looping indefinitely or waiting to die.
+At 30% HP or below, it prioritizes Heal instead of risking the second attempt.
+Existing Shield, a recent successfully cast Shield / Weakened Soul lockout,
+disabled Shield, or insufficient mana are direct-Heal fallbacks.
+An unconfirmed proactive Shield keypress no longer blocks emergency Shield
+for the old 19-second refresh interval.
+
+Every low-HP **DO heal** action now includes its Shield decision: disabled, aura
+reported present/estimated, recent confirmed cast/likely Weakened Soul, recent
+keypress, prior unconfirmed attempt, or insufficient mana reserve. A generic
+`Addon spell signal: failed` still does **not** identify which spell the server
+rejected. A successful Power Word: Shield keypress is not guaranteed until a
+corresponding cast success is confirmed.
+
+For the reported 43% HP, 99% mana failure: check **Use Shield** in Farm settings,
+check the Shield key, and inspect the next `DO heal` reason. If the addon reports Shield active or a recent successfully cast Shield lockout,
+Heal is the correct fallback. **Enable Use Shield in Farm settings**, confirm
+its keybind and self-cast macro, and configure/test Stop Wand before Heal to
+ensure the wand actually stops. An unverified addon signal cannot guarantee
+protection, and the log cannot prove that the wand GCD caused a specific failure.
+Shield is not automatically forced on users who disabled it.
+
+## Testing
+
+`python -m pytest -q` (offline simulation only). `texlua` syntax checks. No
+live-client verification or guaranteed automation compatibility.
+
+---
+
+# PriestBot v0.32.0 — Wand → Emergency Heal / GCD Sync
+
+This release is cumulative from v0.31.9. Update from ZIP, then `/reload` in WoW: PriestBridge now has additional optional optical signals.
+
+### Combat timing and healing
+
+- PriestBridge checks `C_Spell.GetSpellCooldown(61304).isActive` for the actual WoW global cooldown and displays **active, ready, unknown** (`/pb gcd`). Because cooldown-duration numbers can be secret in combat, only the explicitly readable boolean is used. If unreadable or unsupported, PriestBot uses its previous 1.5-second conservative timer.
+- PriestBridge separately displays whether an actual **Heal / Lesser Heal** `UNIT_SPELLCAST_START` occurred. It does not treat a wand channel or an ordinary keypress as proof of a Heal. A failed Heal is eligible for a bounded GCD-safe retry; if the new signal says no Heal started after ~1.25 s, PriestBot releases the long false cast watchdog.
+- Healing remains **Shield → GCD → Heal** when Shield is appropriate, with the usual mana checks, lockout rules, healing threshold, and movement release protections.
+- **Optional reliable wand interruption**: in the WoW macro interface create a dedicated button:
+
+  ```
+  /stopcasting
+  /stopattack
+  ```
+
+  Bind that action button to the key shown as **Stop wand (/stopcasting macro)** (default `shift+6`, but existing customized bindings may migrate to another unused key). Then check **Stop Wand before Heal (bind /stopcasting)** in the Farm rotation settings. The option defaults OFF to avoid pressing an unknown or potentially harmful key until you verify the macro in-game. With it enabled, PriestBot sends the stop-wand key once when emergency healing interrupts wanding; it does **not** use the `!Shoot` key as a toggle. The game must still actually honor the macro—verify manually with a supervised test.
+
+### Verification
+
+1. Install ZIP with **Update from ZIP**, then `/reload` WoW. Confirm app version `0.32.0`.
+2. In WoW use `/pb gcd` when idle (should be `ready`) and immediately after a spell (should briefly be `active`; `unknown` means the old timer will be used).
+3. Test the dedicated stop-wand macro *manually* and set the correct key in PriestBot before enabling the new checkbox. Ensure that Heal is a self-cast macro and that a real Heal cast starts.
+4. Test under supervision. Look for GCD status in metrics, `DO stop_wand`, `DO shield`, and `DO heal` in that order when Shield is needed. Never assume the player is safe if the spell is rejected or telemetry is unreadable.
+
+All prior camera searching, multi-mob read-only counts, long approach, Well Fed, tag guard, recovery, and offline learning remain in the release. Client behavior is not verified by Python/Lua simulations.
+
+---
+
+# PriestBot v0.31.9 — Camera-facing movement + Heal diagnostics
+
+## What changed
+
+- **RMB + LMB for all verified vision-guided forward approaches**, even when Tab finds an enemy before any camera sweep. This replaces the earlier behavior that used W unless the scan had already panned the camera. Requires foreground mode, experimental movement, selected-nameplate vision, and the existing both-mouse movement setting. Manual/unverified forward actions remain guarded.
+- **Heal diagnostics**: after a live Heal keypress, a generic `failed` event produces a prominent log warning with player health/mana and the configured Heal binding. Two failures in a row also sound an alert. The client does not name the failed spell in that event; the warning is correlated but not proof of causation.
+- If Renew succeeds immediately after an attempted Heal, a separate keybinding-check warning is logged. This is a clue, not proof of an incorrect Heal binding (a manual Renew could have been cast).
+- No changes to the Power Word: Shield-before-Heal priority, GCD, combat watchdog, cursor isolation, Well Fed logic, or addon telemetry. The recorded 01:10:52/55 Heal failures still need in-game diagnosis.
+
+## Install
+
+1. Completely exit all copies of PriestBot, then **Update from ZIP** with this archive.
+2. Verify the application title shows **0.31.9**. `/reload` is not required because PriestBridge has not changed.
+3. Enable Experimental approach, selected-nameplate vision, continuous range approach, and the existing *Vision approach: both mouse buttons* option. Leave Click-to-Move off during supervised testing.
+4. Test an out-of-range target found by **Tab before any camera pan**: the forward motor should release/hold RMB + LMB rather than W, then release in range.
+5. For healing, verify the Heal keybinding manually in WoW: a safe explicit self-cast macro is `#showtooltip Lesser Heal` then `/cast [@player] Lesser Heal` (two lines). Check the action-bar binding and monitor actual cast-completion events in a controlled encounter.
+
+## Testing
+
+Run `python -m pytest -q`. Simulated engine/motor and Heal diagnostic tests cover behavior but cannot prove live WoW camera response or the exact reason a real spell failed. Real-client verification is still required.
+
+# PriestBot v0.31.8 — Shield-before-Heal + faster camera survey
+
+## v0.31.8: protective Shield before casted Heal and faster camera survey
+
+- At the user-configured Heal threshold (default **60% HP**, not a hardcoded 50%), PriestBot attempts **Power Word: Shield first** when Shield is enabled, missing, out of its lockout/retry period and sufficient mana is available. After the shared GCD, it attempts Heal/Lesser Heal. This protects the cast from melee pushback when the Shield actually lands.
+- If Shield is already up, restricted by Weakened Soul, disabled, unavailable or lacks mana reserve, Heal takes priority immediately. One Shield attempt per low-health episode avoids failed-cast loops.
+- This order also applies when approaching, recovering line of sight, and healing between mobs. Existing keybindings, continuous range walk, Well Fed and training data are unchanged.
+- **Faster camera-only mob surveying:** each left-mouse drag covers **150 pixels** by default (previously 100), with shorter pre/post-motion delays (40/25 ms instead of 60/50 ms). Old installed `camera_search_pixels=100` defaults migrate to 150; customized non-default distances are preserved. Adjust `camera_search_pixels` in `config.json` if your client rotates too far or too little. The mouse is still released before the cursor is restored; the previous v0.31.7 isolated Win32 cursor binding remains in place.
+- Enable **Power Word: Shield** and **Heal** in PriestBot and assign a valid self-cast Shield key. The existing Shield checkbox controls whether this behavior is active. The pre-pull Shield mana reserve setting also gates the defensive attempt (default 50% mana); Heal remains the fallback.
+
+# PriestBot v0.31.7 — isolated Win32 cursor API (PyDirectInput compatibility hotfix)
+
+**Fixes the repeated `ArgumentError('argument 1: TypeError: expected LP_POINT instance instead of pointer to POINT')` on `camera_pan_right` and subsequent `next_target`.** The v0.31.6 attempt to configure `ctypes.windll.user32.GetCursorPos.argtypes` overwrote a globally shared ctypes function wrapper also used by PyDirectInput's failsafe cursor checks. PyDirectInput has a separate `POINT` structure; its next mouse or keyboard call then raised a ctypes type error. Merely using `ctypes.wintypes.POINT` was insufficient.
+
+- v0.31.7 uses **separate `ctypes.WinDLL('user32', use_last_error=True)` wrappers** for `GetCursorPos` and `SetCursorPos`. It never changes the signatures on `ctypes.windll.user32`, leaving PyDirectInput's own `POINT` type intact. Camera pans still save/restore cursor position after mouse-up, and the mouse stays put between search sectors.
+- If a Win32 cursor-pointer mismatch somehow recurs *specifically* during `camera_pan_right`, camera-only survey is disabled **for that running session** and target discovery falls back to the already-supported bounded character-turn search, with a clear `CAMERA SURVEY FALLBACK` log. This does not rewrite the saved config. Other native driver failures remain safety critical; PriestBot cannot guarantee gameplay if OS input cannot be sent.
+- **No combat/rotation/addon/telemetry logic is changed.** All previous v0.31.6 features, including Well Fed maintenance, are preserved. The `PriestBridge` addon files are unchanged, so `/reload` is not necessary for this Python-only hotfix.
+- Tests now include a native ctypes pointer-type collision reproduction; repeated camera pans, alignment, two-button forward input, and fallback-to-character-turn checks. These are simulated input tests, not a live Windows/WoW verification.
+
+**Install:** Completely exit every PriestBot process. Use the existing desktop **Update from ZIP** with `PriestBot-v0.31.7-cursor-api-isolation.zip`, then verify the title reads **PriestBot 0.31.7**. For the first test, enable foreground camera-only surveying and check that it completes several `camera_pan_right` actions without any `LP_POINT` errors. Dry-run first, then supervised live input. If input becomes unavailable, the bot may be unable to prevent damage; do not leave it unattended while validating.
+
+---
+
+# v0.31.6: camera cursor Win32 hotfix + persistent recovery + Well Fed
+
+- Fixes `GetCursorPos` `LP_POINT` type mismatch on Windows.
+- Recoverable target/vision/telemetry failures pause/retry rather than terminating the worker. F9 stops immediately; unreleasable input failures still stop for safety.
+- Opt-in **Maintain Well Fed** between pulls. Assign a real stat-food action-bar key in **Spell key bindings** (default `shift+5`, not provided by WoW). When PriestBridge reports `Well Fed=absent` and `player_in_combat=no`, with health safe and no selected target, PriestBot presses food once, waits at least 11 seconds without game input, and verifies status; a retry guard prevents item spam.
+- `/pb wellfed` prints readable status (unknown if restricted). No food is consumed when the aura is unknown or present. Auto-eating will not function without WoW client providing trustworthy read-only signals.
+- Test: pause the bot, `/reload`, `/pb wellfed` outside combat, confirm the key points to Well Fed STAT food (ordinary food might not provide it), enable the checkbox, dry-run first.
+
+# PriestBot v0.31.0 — camera-only mob survey and read-only multi-mob telemetry
+
+Built from v0.30.1; previous rotation, GCD, Heal recovery, adaptive steering,
+range-goal approach, recording and watchdog behavior are retained.
+
+## Camera-only sector search (opt-in)
+
+In Setup & Tools, enable **Experimental approach**, **Scan nearby mobs** and
+**Camera-only survey** (recommended and enabled by default when scanning is selected).
+When Tab finds no target twice, each subsequent search sector sends a short
+*left mouse-button horizontal drag* with bounded relative movement, releases
+the mouse, then Tabs again. This changes **camera** direction without
+issuing character turn keys. Once an enemy is selected, the existing selected-
+nameplate CV turns the character and approaches until spell range. A one-time
+foreground right-mouse mouselook pulse first aligns the character's heading
+to the camera direction (test on your client). **Disable Click-to-Move** before
+using this mode: certain Classic clients issue unintended Click-to-Move on
+right-button release. Requires
+foreground WoW focus, addon telemetry and stationary fleeing-target tracking
+OFF. Disable camera-only survey to return to the legacy character-turn sector
+sweep. Set `camera_search_pixels` (20–240, default 150) in config.json to
+calibrate for your mouse sensitivity; 12 sectors aren't guaranteed 360°.
+
+**Important:** Some WoW clients use player facing rather than camera view for
+Tab targeting; a camera pan alone may not expose more targets. Verify it
+actually selects side mobs on *your* Forever client in DRY RUN before live
+inputs. Camera/body orientation may also differ after free-look; test your
+existing vision steering and facing correction after target acquisition.
+Camera drags are released on every exception, loss of focus, or F9 signal.
+
+## Multi-mob read-only telemetry (no fear auto-cast)
+
+The updated PriestBridge publishes an optional sidecar alongside the existing
+native HP, combat-event, target, aura, and spell-range pixels. Run `/pb mobs`
+to print the latest counts, or press **F6** to inspect the app dashboard:
+
+- `visible`: living hostile **nameplate tokens visible now** (not off-screen mobs).
+- `engaged`: visible hostiles where `UnitThreatSituation('player', unit)` reports
+  any threat status (including 0).
+- `attacking`: subset where threat status is 2 or 3 (primary target is player).
+- `near8`: subset attacking the player for which `CheckInteractDistance(unit, 2)`
+  *approximately* indicates within 8 yards. This function may be restricted.
+- `--`/`unknown`: unreadable, restricted, or older addon; **never infer zero**.
+- Counts saturate at `15+`. These are not guaranteed complete world counts.
+
+Normal and compact PriestBridge strips now extend to 416 logical pixels.
+Keep the full strip visible or disable `/pb signals off` only for debugging;
+new sidecar remains optional for older releases. AoE and Psychic Scream remain
+**advisory-only/unimplemented**, no automatic fear or multi-mob rotation.
+The read-only data is included in recorded observation metadata.
+
+**Install:** Stop worker → Update from ZIP → choose v0.31.0 ZIP → reload WoW
+(`/reload`) → `/pb mobs`, F6, DRY RUN. Calibrate camera drag before live use.
+
+## Prior release history
+
+# PriestBot v0.30.1 — progress-aware combat timeout and Heal-aware stall detection
+
+**Fix:** Combat no longer ends at the old 38-second cutoff if a target is still losing HP. The old `target_timeout_s=38.0` installed default automatically migrates to **120 seconds** (explicit alternative custom values stay unchanged). The 120-second ceiling is an **absolute emergency cap**, regardless of recent damage or repeated heals; it is not a target for normal combat.
+
+The **13-second stuck-target check** now measures offensive time without meaningful enemy HP loss, rather than wall-clock time spent healing. A casted Heal pauses that clock until success/failure or the existing bounded `heal_cast_fallback_s` window (default 6.5 seconds), without erasing prior stalled time. Confirmed enemy HP damage resets the no-damage clock; on low-HP mobs a single measurable pixel of HP loss can count as progress. Range-guided approach remains governed by its separate movement timeout. The existing stop-on-low-HP-unknown, no-target, and telemetry safety behavior is unchanged.
+
+**Expected behavior:** At 38.5 seconds with an 8.4% HP target that lost HP 0.7 seconds earlier, keep attacking. An enemy immune/unreachable for approximately 13 seconds of actual attacking is still cleared or stopped according to existing safety rules. At 120 seconds on one target, stop and log the emergency cap even if damage is occurring. The stop message includes engagement age, time since actual HP progress, remaining HP, and active non-damage time.
+
+**Update:** Stop the worker. Use the existing desktop **Update from ZIP** function and select `PriestBot-v0.30.1-combat-watchdog.zip` without extracting it. Settings, bindings, `.venv`, and demonstrations remain untouched. **No WoW `/reload` is required:** PriestBridge is unchanged from v0.30.0. Test in dry-run, then supervise a fight with F9 emergency stop available. These changes are verified by automated Python tests; actual WoW Forever client behavior is not yet verified.
+
+---
+
+# PriestBot v0.30.0 — nearby-mob sector search and camera-tolerant tracking
+
+- **Adaptive steering:** turns use proportional 50–160 ms pulses (rather than a fixed 220 ms), respond to observed nameplate movement, and shrink further after crossing center. This reduces the left-right overshooting in the reported x=.41 → .80 → .40 example. Every movement hold stays within the existing 50 ms Windows input safety minimum.
+- **Opt-in surrounding-mob scan**: when ordinary Tab searches repeatedly miss, PriestBot rotates in place in short pulses and tries Tab after each turn. Stops rotating immediately when a living target is confirmed; never rotates during combat, healing, or mana recovery.
+- Uses the **Turn right** key, not mouse dragging: the aim is to change character facing, not merely pan a free camera. Approximate sweep coverage is time-based; adjust `search_sweep_turns` (default 12) and `search_sweep_turn_s` after verifying rotation on your client. The number of degrees is not measured or guaranteed to be exactly 360.
+- **Camera-tolerant target tracking**: if the selected nameplate disappears while you manually adjust the camera, PriestBot remains stationary and waits for it to reappear, for up to `vision_marker_grace_s` (default 3.5 seconds). It does not press W without a verified marker.
+- Scan is disabled by default. A 12-sector sweep with 0.30-second turns totals approximately 3.6 seconds of rotation, not a verified 360°. Spells and target selection cannot be inferred from red bars alone; normal Tab remains the actual selection method.
+- Scan is disabled by default. To opt in, enable Experimental approach and Scan nearby mobs in Setup & Tools, select **addon telemetry** and **foreground input**, and verify movement keys.
+- Keeps v0.29 GCD-safe casts, Shadow Word: Pain >55%, target-life telemetry, visual steering, spell-range goals and existing stop controls. Test in dry-run first and never run near cliffs/obstacles; no pathfinding is provided.
+
+---
+
+# PriestBot v0.29.0 — Combined v0.26.1 casting safeguards + v0.28.0 vision-guided range approach
+
+This release merges the **exact v0.26.1 cast scheduler and Pain changes** into the **complete v0.28.0 vision-steering and spell-range build**, using v0.26.0 as the three-way merge base. It preserves all pre-existing v0.25.4 self-buffs, target-state telemetry, learning data and install/updater behavior. It does not replace your saved configuration or keybindings.
+
+**The integrated rotation:** The selected nameplate guides approach toward the mob until the first chosen offensive spell is in range. The first spell respects the same centralized global cooldown as all subsequent casts. Pain is only cast/retried above 55% target HP. When the mob is at 55% or below, range guidance chooses the direct damage/wand spell instead. Heal failures no longer force the full long-cast fallback wait. Live spell inputs have configurable 45–180 ms timing variation, rebased to the actual sent time.
+
+**Install:** Stop farming, open PriestBot → **Update from ZIP**, select `PriestBot-v0.29.0-combined.zip` without extraction, and allow the bundled PriestBridge addon to install. In WoW, type `/reload`. Use F6 to verify target flags, target-nameplate marker and spell-range signals; only then trial in dry-run and a short attended live fight. Vision movement requires foreground mode, visible nameplates, Experimental approach + Require selected nameplate vision; F9 stops input.
+
+**Limitations:** Visual steering is not obstacle-aware pathfinding. WoW Forever may restrict some spell-range/nameplate APIs; unknown values stop guided approach instead of causing blind walking. No validation against an actual game client has been performed for this combined build.
+
+---
+
+# PriestBot v0.28.0 — approach until your first spell is in range (experimental)
+
+This release builds directly on **v0.27.0**, retaining the target-nameplate marker, target-exists/dead telemetry, the v0.25.4 healing/buff behavior, and your saved keybindings.
+
+**What changed:** PriestBridge now obtains four real spell-range results using `C_Spell.IsSpellInRange` for **Mind Blast**, **Shadow Word: Pain**, **Smite**, and **Shoot**, where WoW Forever permits readable results. Those signals are rendered into an additional optical row and decoded by Python without reading game memory.
+
+- After Tab, PriestBot chooses the **first offensive spell its current rotation would try**. For example, Mind Blast → Shadow Word: Pain → wand, or Pain → Smite. It checks whether that spell is in range **before sending a cast**.
+- If out of range and both experimental walking and selected-target vision are enabled, it first turns toward the actual marked nameplate. Once centered, it walks in **0.45-second increments with a new screenshot/range check between steps**. The former six-step total allowance no longer ends a range-confirmed approach.
+- The first time the spell becomes **in range**, PriestBot stops walking and attempts that opener. It does not need to make another failed cast to discover the distance.
+- Short increments remain important for directional corrections, focus protection, and ensuring the bot releases W. They do **not** mean a low total travel limit.
+- Safety: the opt-in route retains a **default 18-second total approach timeout**, target-change checks, no-blind-W rule, healing priority, missing-marker stop, and F9 panic stop. It cannot see obstacles, drops, water, or enemies behind the camera. If range becomes unknown during a confirmed approach, it stops rather than continuing blindly. If the initial range API is unavailable, the older range-error fallback remains bounded.
+
+### Installation and first test
+
+1. In your existing PriestBot desktop app select **Setup & Tools → Update from ZIP...**, choose this v0.28.0 ZIP without extracting, allow addon installation, and type `/reload` in WoW.
+2. With a live enemy selected, enter **`/pb pullrange`**. Expect `Mind Blast=out` or `Mind Blast=in` according to the actual target distance. If your client reports `unknown`, this cannot use reliable range-guided approach for that spell.
+3. Enable enemy nameplates, and confirm the teal/pink/amber marker above the selected enemy using **`/pb vision`** and F6. In **Setup & Tools** enable **Experimental approach** and **Require selected nameplate vision**, with stationary target tracking off. Use **foreground input**.
+4. First use **DRY RUN** to verify decisions. Then supervise a single flat-terrain pull with F9 available. Do not run this movement mode unattended or near hazards.
+
+**Validation:** Full Python regression suite and local Lua optical mock; **not yet live-tested against WoW Forever**. The WoW API may return nil/secret values on some targets or client patches, and the marker cannot be detected if the target nameplate is behind the camera or absent.
+
+---
+
+# PriestBot v0.27.0 — selected-target vision steering (experimental)
+
+This release is based on the complete **v0.26.0** ZIP, and retains target-existence/death telemetry, v0.25.4 healing pushback, Fortitude/Inner Fire, learning/recording and the existing desktop updater.
+
+**Why:** the older range-error handler sent `W` without knowing where the Tab-selected mob was. A target off to the side did not get any closer, and repeated forward steps were unsafe.
+
+**What changed:**
+
+- PriestBridge uses WoW Forever's `C_NamePlate.GetNamePlateForUnit('target')` (when accessible) to show a small distinctive **teal / pink / amber** marker on the *selected enemy's visible nameplate*. It never turns or targets in Lua and never reads protected unit coordinates.
+- A new Python image decoder looks for that unique marker **inside the currently focused WoW client area**. The old generic red-nameplate detector remains advisory-only; its candidates are not allowed to steer.
+- On a game-confirmed `range` or `facing` error, PriestBot first locates the selected marker, turns **left or right** toward horizontal center in 0.22-second pulses, then (for range only) walks forward **one** bounded 0.45-second pulse and retries the attack. Turns must demonstrably improve alignment; missing/ambiguous markers, missing target telemetry, or turn/walk limits block movement.
+- No blind `W` fallback. The `turn_left` action now has a separate binding (default **Left arrow**), alongside `turn_right` (Right arrow) and `move_forward` (W).
+- This experimental path works in **foreground mode only**. Existing background combat (without experimental vision walking) is unchanged. Camera movement after a keypress and target direction are inferred visually, not guaranteed by the WoW client.
+
+### Enabling and checking
+
+1. In WoW, enable enemy nameplates (usually the **V** binding, depending on your key settings). Keep the full game client visible and use foreground input. Target an enemy with Tab and verify that the three small colored squares appear near its nameplate; `/pb vision` reports whether the addon found the plate. `/pb vision on` re-enables the marker if needed.
+2. In PriestBot, under **Setup & Tools**, enable both **Experimental walking/turning** and **Require selected nameplate vision**. Turn off **Track fleeing mobs** (stationary mode) while testing vision walking. Confirm **Turn left**, **Turn right**, and **Walk forward** in **Spell key bindings**. Both toggles are off by default for existing installations.
+3. Press **F6** while WoW is foreground. Verify that `Selected target vision: x=...` is logged. No match means no steering is permitted; do not turn on live keys until the marker is visible.
+4. Start **DRY RUN** in a flat, empty area and watch for `WOULD turn_left`, `WOULD turn_right`, and `WOULD move_forward` decisions following a range/facing error. Only then attempt one supervised live pull with **F9 panic stop** ready.
+
+**Limits:** A selected mob outside nameplate range, behind the camera, hidden by terrain, or restricted by Forever's combat API may not have a detectable marker; the bot stops movement instead of guessing. Horizontal image alignment does not establish distance, path safety, cliffs, collision-free terrain, or whether camera controls match the expected rotation. This is not a pathfinder, obstacle avoider, or general autonomous navigation system. If WoW refuses target-nameplate drawing in combat, no movement should occur.
+
+**Validation:** Offline Python regression suite and a mock Lua UI/nameplate rendering test. **No verified live WoW Forever movement test** yet.
+---
+
+# PriestBot v0.26.1 — GCD-safe healing, Pain threshold and cast timing
+
+- Every live spell/Shoot press has an independent, interruptible **45–180 ms** input delay (configurable via `cast_jitter_min_ms` and `cast_jitter_max_ms`). Cooldowns and watchdogs are anchored to the actual input time, not the earlier decision time. Dry-run actions remain instant and deterministic.
+- **One central global cooldown** prevents Heal, Shield, Renew, Pain and every other supported cast from issuing before the previous cast's 1.5-second GCD has elapsed. This fixes the Pain → immediate failed Heal sequence. Emergency healing still has priority once the GCD expires.
+- New failed-Heal recovery releases the conservative 6.5-second pushback watchdog on a newly observed failed spell event, then retries with a short 0.65-second backoff, while retaining the GCD lock. A genuine in-progress cast still cannot be interrupted.
+- Shadow Word: Pain is only attempted or retried when target HP is **strictly above 55%** and the debuff is missing/expired; below or at 55%, switch to the configured direct damage/wand strategy. The prior successful-cast and aura estimates still prevent duplicate applications when Forever hides debuff details.
+- The combat safety timeout remains **38 seconds per target**. A timeout log does not prove that the preceding Heal failed because of GCD; it means that the target exceeded this separate safety limit. Inspect target HP progress and cast events in a supervised test.
+
+**Install:** Pause PriestBot → Setup & Tools → **Update from ZIP** → select `PriestBot-v0.29.0-combined.zip` without extracting. Your config, learning data and keybindings are preserved. No `/reload` is required for these Python-only engine changes (the PriestBridge Lua is unchanged). Test in DRY RUN and then a short attended LIVE INPUT session.
+
+---
+
 # PriestBot v0.26.0 — precise target existence/death detection
 
 - **Fixed:** A living mob at 5%, 1%, or even a visually rounded 0% HP is not treated as dead. Any positive fraction remains a valid combat target; when accessible, independent `UnitExists("target")` and `UnitIsDeadOrGhost("target")` signals decide target loss/death.
@@ -1238,3 +2721,127 @@ Shoot is rejected during GCD, the bot could incorrectly believe wanding started.
 - Clone the repository to work on code or run tests with `python -m pytest`. Optional GPU training is covered in earlier version notes.
 - `priestbot/icon_asset.py` embeds the *Classic WoW Priest* class-icon image and generates `%LOCALAPPDATA%\PriestBot\PriestBot.ico` at installation. It is a third-party game asset; this project is unaffiliated with Blizzard.
 - No open-source license has been assigned by the owner.
+
+
+## v0.31.1 — longer approach holds and optional unclaimed-target checks
+
+- While the target's verified nameplate is centered and its opening spell is out of range, hold W for 1.15 seconds by default, instead of a 0.45s tap. If slightly off center, use a shorter hold up to 0.70s. W is always released at the end of each hold and camera, safety, GCD and spell-range telemetry are checked again. `approach_long_step_s` may be adjusted up to 1.4s; it is not unbounded walking.
+- PriestBridge uses `UnitIsTapDenied('target')` with secret/restricted safeguards. `/pb tap` shows yes (tag denied), no (available), unknown (unreadable).
+- Setup & Tools adds **Skip mobs tagged by others**, initially disabled for backward-compatible installations. First check `/pb tap` on eligible and already-claimed targets; then enable the checkbox. When enabled, `yes` clears the target, `unknown` blocks all attacking/moving and stops safely after 1.5s.
+- The 120-second combat emergency limit and progress-aware watchdog are unchanged. If the app still prints `Target combat exceeded safety timeout`, you are running a pre-v0.30.1 worker; fully close and restart the installed app.
+- Existing settings and keybindings are preserved. Update from ZIP, `/reload` for the addon, then dry-run and supervised live tests.
+
+
+## v0.31.2 — camera search target-acquisition crash fix
+
+Fixed the foreground dispatcher crash when camera-only mob searching finds a
+selected enemy. In v0.31.1, `align_body_to_camera` successfully ran RMB
+alignment, then incorrectly fell through into the spell-key dispatcher and
+looked up a non-existent `keys['align_body_to_camera']`, terminating the
+worker. The new `dispatch_game_action` routes camera pan, character alignment,
+movement holds, and spell/target keypresses through mutually exclusive paths.
+A regression test follows a camera pan -> Tab -> target acquired -> alignment
+-> first cast and checks that alignment sends **one** mouse operation with no
+keyboard lookup. Unknown action types now raise an explicit diagnostic.
+
+**Update:** Quit all PriestBot processes, install v0.31.2 through **Update from
+ZIP**, relaunch, and verify the window title. The bundled PriestBridge code's
+only change is the diagnostic version string; /reload is optional unless the
+updater replaced the addon. Test camera-only survey in dry-run, then in a
+supervised open-world pull. Verify an `align_body_to_camera` log line is followed
+by the opening spell instead of `ERROR: KeyError('align_body_to_camera')`.
+There is no live WoW client test in this release.
+
+
+## v0.31.3 — continuous spell-range approach + camera-search fix
+
+Built on all features through v0.31.2. The v0.31.1 camera-search target acquisition
+crash (double-dispatch of `align_body_to_camera`) remains fixed.
+
+**Why earlier walking felt stop-and-go:** v0.31.1 sampled `C_Spell.IsSpellInRange`
+only after W was released. Even a 1.15s step needed a new engine tick and
+marker scan before the next movement command.
+
+**New foreground approach:** When the actual Tab-selected nameplate is centered,
+PriestBridge explicitly confirms a living target, and the opening spell is
+out of range, PriestBot holds W continuously. While W remains held, it samples
+fresh addon spell-range and selected-nameplate vision about every 200 ms. As soon
+as range becomes `in`, W is released and normal casting resumes; it does *not*
+wait for an arbitrary number of W pulses. When the target drifts to the side,
+vision is lost, the target changes or dies, HP needs attention, tagging becomes
+unsafe, or range is unreadable, it releases W immediately. F9 and loss of game
+focus release the key even during a long hold.
+
+A strict 18s total approach budget still applies (configurable
+`approach_timeout_s`); W will never be held indefinitely. **This is NOT
+obstacle-aware pathfinding.** Test in open terrain under supervision. If the
+range result isn't readable, the controller falls back to the prior short
+movement path or stops safely—never blind continuous W.
+
+Setup & Tools has a new **Continuous W until opening spell is in range** checkbox,
+on by default *within the already opt-in vision/movement system*. It requires
+foreground mode, active `Experimental approach`, selected-nameplate vision, and
+PriestBridge `/pb pullrange` returning `in` or `out`. The learning model is still
+offline/advisory-only; multi-target Psychic Scream is still read-only telemetry.
+
+**Install:** Stop all PriestBot copies, **Update from ZIP** using v0.31.3, then
+relaunch, verify version and F6. `/reload` in WoW is optional unless the addon
+was replaced; test dry-run, then a short supervised pull. Watch for
+`DO move_forward - Continuous W approach...` followed by
+`Released W: opening spell in range`. The release has automated motor/sensor
+regressions but has NOT been validated against a live WoW Forever client.
+
+
+## v0.31.4 — body-facing camera survey handoff + two-button approach
+
+**Fix:** After a camera-only surrounding-mob sweep, the Priest could appear
+centered on a Tab-selected mob while the character still faced its *original*
+heading. A plain W hold walked in the wrong direction. The camera-alignment
+probe alone did not prove the character had turned.
+
+- Keep character stationary while surveying via left-button camera drags.
+- When a living enemy is selected, issue `align_body_to_camera` before any
+  *pending* range/facing movement (previously a pending error could bypass it).
+- If the bot has performed a camera survey, subsequent forward approach uses
+  **right + left mouse buttons held together**: RMB faces the character toward
+  the camera, LMB starts forward movement. Plain W remains the fallback when
+  no camera sweep occurred, or when you disable the option.
+- While walking, continue sampling real spell range and selected-nameplate
+  position; release both buttons when in range, selected target disappears,
+  target shifts out of alignment, health is critical, F9 fires, app loses focus,
+  or telemetry fails. Release LMB before RMB to end forward movement first.
+- Works for continuous and bounded step modes. 18-second approach limit,
+  camera marker confidence and click-to-move guidance are unchanged.
+
+**Settings:** Enable Experimental approach, Require selected nameplate vision,
+Scan nearby mobs, Camera-only survey, and **After camera survey: both mouse
+buttons to face camera and approach**. Continuous forward approach can remain
+on. This feature is on by default for camera-survey approaches and may be
+disabled without changing your saved spell keys.
+
+**Important:** Disable WoW's **Click-to-Move** option before enabling mouse
+movement: certain Classic clients have incorrectly treated RMB release as a
+ground-movement click. The two-button motor is foreground only; Windows and
+WoW client input must be verified in a supervised test. F9 immediately stops
+movement and attempts to release both mouse buttons. There is still no
+obstacle pathfinding or guarantee that the camera direction is navigable.
+
+
+## v0.31.5 — no desktop mouse drift during camera scans
+
+Camera-only mob search now snapshots the Windows cursor before each left-button
+drag and restores its original screen position **after** releasing the button.
+It does not restore the cursor if WoW has lost focus, avoiding a mouse teleport
+in another application. The one-pixel mouselook nudges used for character alignment
+and RMB+LMB movement also restore the cursor after both buttons have released.
+There is no change to camera sweep angle, combat rotation, target tracking,
+spell-range checking, or the 120-second combat watchdog.
+
+**To install:** Stop all PriestBot instances, Update from ZIP using v0.31.5,
+then confirm the title reads PriestBot 0.31.5. PriestBridge's Lua logic has not
+changed; its addon version label is updated only. No `/reload` is required for
+the Python-only behavior, though the updater may install the new addon label.
+**Test:** watch the Windows pointer during a full no-target camera sweep; it
+should return to the same position after every sector. Supervise the first run.
+If your client captures and hides the cursor in its own mouselook mode, actual
+Windows cursor behavior still requires in-game validation.

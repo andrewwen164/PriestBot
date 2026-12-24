@@ -31,11 +31,12 @@ def test_pain_confirmed_does_not_cause_second_wand_press():
 def test_healing_cancels_pending_wand_start():
     e = PriestEngine(Config(main_damage="wand", use_shield=False))
     assert e.update(o(), 0).action == 'pain'
-    assert e.update(o(hp=.4), .3).action == 'heal'
+    assert e.update(o(hp=.4), .3).action is None
+    assert e.update(o(hp=.4), 1.5).action == 'heal'
     assert e.wand_start_at is None
     assert e.update(o(hp=.9,target=.8), 2.1).action is None
     assert e.update(o(hp=.9,target=.8), 3.6).action is None
-    assert e.update(o(hp=.9,target=.8), 6.9).action == 'wand'
+    assert e.update(o(hp=.9,target=.8), 8.1).action == 'wand'
 
 
 def test_target_change_cancels_pending_wand_start():

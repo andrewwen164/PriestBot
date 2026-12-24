@@ -1,4 +1,4 @@
 {
-  "version": "0.26.0",
-  "description": "Full target-state telemetry: separate existence/death flags, 0.001% HP preservation and safe zero-HP handling. Retains v0.25.4 healing, Fortitude and Inner Fire."
+  "version": "0.38.2",
+  "description": "Fix self-buff upkeep starved by continuous A/B patrol; enabled Fortitude and Inner Fire refresh before patrol navigation with bounded retries and visible startup status; PriestBridge unchanged."
 }

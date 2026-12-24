@@ -134,7 +134,8 @@ def observation_dict(obs) -> dict:
     return {name: getattr(obs, name, None) for name in (
         "hp", "mana", "target_hp", "casting", "error", "error_seq",
         "shield_aura", "pain_aura", "success_spell", "success_seq", "target_seq",
-        "fortitude_aura", "inner_fire_aura", "target_exists", "target_dead")}
+        "fortitude_aura", "inner_fire_aura", "well_fed_aura", "player_in_combat", "target_exists", "target_dead",
+        "mobs_visible", "mobs_engaged", "mobs_attacking", "mobs_near8", "gcd_active", "heal_casting")}
 
 
 def _jsonl_write(file, obj):

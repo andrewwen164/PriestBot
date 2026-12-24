@@ -169,6 +169,8 @@ def _status(rgb: np.ndarray, x: int, y: int, scale: float):
         err='failed'
     elif r > 200 and g > 200 and b < 65:
         err='pain_resist'
+    elif r > 200 and 95 <= g <= 160 and 135 <= b <= 210:
+        err='cooldown'
     elif 50 <= r <= 120 and 50 <= g <= 120 and 50 <= b <= 120:
         err=None
     else:
@@ -300,6 +302,363 @@ def _target_state(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int):
     return exists, dead
 
 
+def _pull_ranges(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int):
+    """Read v0.28 optional opener range checks (True/False/unknown)."""
+    def sample(px):
+        sx = x + round((px + 4) * scale)
+        sy = y + round((row_y + 4) * scale)
+        if sx < 0 or sy < 0 or sx >= rgb.shape[1] or sy >= rgb.shape[0]:
+            return None
+        return tuple(int(v) for v in rgb[sy, sx, :3])
+
+    marker = sample(248)
+    if marker is None or not (marker[0] >= 180 and 65 <= marker[1] <= 150
+                              and marker[2] >= 195):
+        return None, None, None, None
+    values = []
+    for px in (260, 272, 284, 296):
+        color = sample(px)
+        if color is None:
+            raise BridgeNotFound('PriestBridge range telemetry partially clipped')
+        r,g,b = color
+        if g >= 190 and r < 75 and b < 75:
+            values.append(True)
+        elif r >= 190 and g < 75 and b < 75:
+            values.append(False)
+        elif 40 <= r <= 120 and 40 <= g <= 120 and 40 <= b <= 120:
+            values.append(None)
+        else:
+            raise BridgeNotFound('Unrecognized PriestBridge spell-range color')
+    return tuple(values)
+
+
+def _mob_counts(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int):
+    """Optional v0.31 read-only nameplate threat telemetry (None=unknown)."""
+    def pixel(px, size):
+        sx = x + round((px + size/2) * scale)
+        sy = y + round((row_y + 4) * scale)
+        if sx < 0 or sy < 0 or sx >= rgb.shape[1] or sy >= rgb.shape[0]:
+            return None
+        return tuple(int(v) for v in rgb[sy,sx,:3])
+    marker = pixel(316,8)
+    if marker is None or not (marker[0] < 65 and 180 <= marker[1] <= 245
+                              and 125 <= marker[2] <= 215):
+        return None,None,None,None
+    values=[]
+    for px in (332,348,364,380):
+        col = pixel(px,10)
+        if col is None:
+            raise BridgeNotFound('PriestBridge mob-count row is clipped')
+        r,g,b=col
+        if 65 <= r <= 120 and 65 <= g <= 120 and 65 <= b <= 120:
+            values.append(None)
+        elif 170 <= g <= 230 and 40 <= b <= 100 and 10 <= r <= 250:
+            approx = int(round((r-24)/14))
+            if 0 <= approx <= 15 and abs((24+approx*14)-r) <= 6:
+                values.append(approx)
+            else:
+                raise BridgeNotFound('Invalid mob-count value encoding')
+        else:
+            raise BridgeNotFound('Unexpected mob-count color')
+    # Read-only telemetry is diagnostic, but impossible subset relationships
+    # still indicate a corrupted optical strip and must not be trusted.
+    for child,parent in ((1,0),(2,1),(3,2)):
+        if values[child] is not None and values[parent] is not None and values[child] > values[parent]:
+            raise BridgeNotFound('Contradictory PriestBridge mob counts')
+    return tuple(values)
+
+
+def _tap_denied(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int) -> bool | None:
+    """Optional v0.31.1 claimed-mob status, with explicit unknown handling."""
+    def sample(px, size):
+        sx = x + round((px + size / 2) * scale)
+        sy = y + round((row_y + 4) * scale)
+        if sx < 0 or sy < 0 or sx >= rgb.shape[1] or sy >= rgb.shape[0]:
+            return None
+        return tuple(int(v) for v in rgb[sy,sx,:3])
+    marker = sample(400, 8)
+    if marker is None or not (20 <= marker[0] <= 90 and
+                              170 <= marker[1] <= 250 and 180 <= marker[2] <= 250):
+        return None
+    color = sample(412, 10)
+    if color is None:
+        raise BridgeNotFound('PriestBridge tap-denied tile clipped by screen')
+    r,g,b = color
+    if g >= 190 and r < 75 and b < 75:
+        return True
+    if r >= 190 and g < 75 and b < 75:
+        return False
+    if 40 <= r <= 120 and 40 <= g <= 120 and 40 <= b <= 120:
+        return None
+    raise BridgeNotFound('Unrecognized PriestBridge tap-denied color')
+
+
+def _target_attacking(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int) -> bool | None:
+    """Optional v0.33.2 selected-target threat evidence; never infer unknown as no."""
+    sy=y+round((row_y+4)*scale)
+    def sample(px,size):
+        sx=x+round((px+size/2)*scale)
+        if sx<0 or sy<0 or sx>=rgb.shape[1] or sy>=rgb.shape[0]:
+            return None
+        return tuple(int(v) for v in rgb[sy,sx,:3])
+    marker=sample(524,8)
+    if marker is None or not (20<=marker[0]<=85 and 135<=marker[1]<=220
+                              and marker[2]>=195):
+        return None
+    color=sample(536,10)
+    if color is None:
+        raise BridgeNotFound('Selected-target attacking tile clipped')
+    r,g,b=color
+    if g>=190 and r<75 and b<75: return True
+    if r>=190 and g<75 and b<75: return False
+    if 40<=min(r,g,b) and max(r,g,b)<=120 and max(r,g,b)-min(r,g,b)<=25:
+        return None
+    raise BridgeNotFound('Invalid selected-target attacking tile')
+
+
+def _well_fed_state(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int):
+    """Optional v0.31.6 Well Fed and player-combat flags; old addon -> unknown."""
+    def sample(px, size):
+        sx = x + round((px + size/2) * scale)
+        sy = y + round((row_y + 4) * scale)
+        if sx < 0 or sy < 0 or sx >= rgb.shape[1] or sy >= rgb.shape[0]:
+            return None
+        return tuple(int(v) for v in rgb[sy, sx, :3])
+    marker = sample(424, 8)
+    if marker is None or not (175 <= marker[0] <= 245 and
+                              120 <= marker[1] <= 215 and 15 <= marker[2] <= 90):
+        return None, None
+    def state(px):
+        color = sample(px, 10)
+        if color is None:
+            raise BridgeNotFound('PriestBridge food telemetry clipped by screen')
+        r, g, b = color
+        if g >= 190 and r < 75 and b < 75: return True
+        if r >= 190 and g < 75 and b < 75: return False
+        if 40 <= min(r,g,b) and max(r,g,b) <= 120 and max(r,g,b)-min(r,g,b) <= 25:
+            return None
+        raise BridgeNotFound('Unrecognized Well Fed/combat signal color')
+    fed, combat = state(436), state(452)
+    return ('present' if fed is True else 'absent' if fed is False else 'unknown'), combat
+
+
+def _gcd_state(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int):
+    """Optional v0.32 GCD active tile. Missing marker means unknown."""
+    def sample(px, size):
+        xx = x + round((px + size/2) * scale)
+        yy = y + round((row_y+4) * scale)
+        if not (0 <= xx < rgb.shape[1] and 0 <= yy < rgb.shape[0]):
+            return None
+        return tuple(int(v) for v in rgb[yy,xx,:3])
+    marker = sample(468,8)
+    if marker is None or not (115 <= marker[0] <= 180 and
+                              35 <= marker[1] <= 100 and
+                              185 <= marker[2] <= 255):
+        return None
+    color = sample(480,10)
+    if color is None:
+        raise BridgeNotFound("PriestBridge GCD signal clipped")
+    r,g,b = color
+    if g >= 190 and r < 75 and b < 75: return True
+    if r >= 190 and g < 75 and b < 75: return False
+    if 40 <= min(r,g,b) and max(r,g,b) <= 120 and max(r,g,b)-min(r,g,b)<=25:
+        return None
+    raise BridgeNotFound("Invalid PriestBridge GCD status color")
+
+
+def _heal_cast_start(rgb: np.ndarray, x: int, y: int, scale: float, row_y: int):
+    """Optional spell-specific Heal/Lesser Heal CAST_START telemetry."""
+    def sample(px, size):
+        xx=x+round((px+size/2)*scale)
+        yy=y+round((row_y+4)*scale)
+        if not (0<=xx<rgb.shape[1] and 0<=yy<rgb.shape[0]): return None
+        return tuple(int(v) for v in rgb[yy,xx,:3])
+    marker=sample(496,8)
+    if marker is None or not (10<=marker[0]<=80 and 175<=marker[1]<=245
+                              and marker[2]>=205): return None
+    color=sample(508,10)
+    if color is None: raise BridgeNotFound('PriestBridge Heal-cast tile clipped')
+    r,g,b=color
+    if g>=190 and r<75 and b<75: return True
+    if r>=190 and g<75 and b<75: return False
+    if 40<=min(r,g,b) and max(r,g,b)<=120 and max(r,g,b)-min(r,g,b)<=25: return "unknown"
+    raise BridgeNotFound('Invalid PriestBridge Heal-start status')
+
+
+def _player_dead_state(rgb: np.ndarray, x: int, y: int, scale: float,
+                       compact: bool) -> bool | None:
+    """Read explicit player-death status, not an ambiguous empty health bar.
+
+    A missing marker means an older addon; unknown or restricted API readings
+    stay None and must never become a false death notification.
+    """
+    yy = y + round(((64 if compact else 120) + 4) * scale)
+
+    def sample(px: int, size: int):
+        xx = x + round((px + size / 2) * scale)
+        if not (0 <= xx < rgb.shape[1] and 0 <= yy < rgb.shape[0]):
+            return None
+        return tuple(int(v) for v in rgb[yy, xx, :3])
+
+    marker = sample(504, 8)
+    if marker is None or not (190 <= marker[0] <= 240 and
+                              20 <= marker[1] <= 90 and
+                              55 <= marker[2] <= 130):
+        return None
+    pixel = sample(518, 10)
+    if pixel is None:
+        raise BridgeNotFound('PriestBridge player death signal clipped')
+    r, g, b = pixel
+    if g >= 190 and r < 75 and b < 75:
+        return True
+    if r >= 190 and g < 75 and b < 75:
+        return False
+    if (40 <= min(r, g, b) and max(r, g, b) <= 120 and
+            max(r, g, b) - min(r, g, b) <= 25):
+        return None
+    raise BridgeNotFound('Invalid PriestBridge player death signal')
+
+
+def _loot_counters(rgb: np.ndarray, x: int, y: int, scale: float, compact: bool):
+    """Independent v0.34 LOOT_OPENED/SLOT_CLEARED/CLOSED event counters.
+
+    The separate row latches rapid Auto Loot events that may be missed by the
+    low-priority, multiplexed training-data semantic packet stream.
+    """
+    row_y = 64 if compact else 120
+    sy = y + round((row_y + 4) * scale)
+
+    def sample(px: int):
+        sx = x + round((px + 4) * scale)
+        if not (0 <= sx < rgb.shape[1] and 0 <= sy < rgb.shape[0]):
+            return None
+        return tuple(int(v) for v in rgb[sy, sx, :3])
+
+    marker = sample(200)
+    if marker is None or not (175 <= marker[0] <= 230 and
+                              60 <= marker[1] <= 120 and marker[2] < 65):
+        return None, None, None  # older addon
+    result = []
+    for px in (214, 228, 242):
+        color = sample(px)
+        if color is None:
+            raise BridgeNotFound('PriestBridge loot counters clipped')
+        r, g, b = color
+        value = round((r - 24) / 14)
+        if not (0 <= value <= 15 and abs(r - (24 + 14 * value)) <= 7
+                and 170 <= g <= 230 and 40 <= b <= 100):
+            raise BridgeNotFound('PriestBridge loot counter invalid')
+        result.append(int(value))
+    return tuple(result)
+
+
+def _loot_filter(rgb: np.ndarray, x: int, y: int, scale: float, compact: bool):
+    """v0.35 policy display. Missing marker means an older addon (fail closed)."""
+    yy = y + round(((64 if compact else 120) + 4) * scale)
+    def sample(px):
+        xx = x + round((px + 4) * scale)
+        if not (0 <= xx < rgb.shape[1] and 0 <= yy < rgb.shape[0]):
+            return None
+        return tuple(int(v) for v in rgb[yy, xx, :3])
+    marker = sample(260)
+    if marker is None or not (40 <= marker[0] <= 95 and
+                              125 <= marker[1] <= 190 and 185 <= marker[2] <= 250):
+        return None, None, None
+    raw_mask, raw_flags, state, raw_high = sample(274), sample(288), sample(302), sample(316)
+    if None in (raw_mask, raw_flags, state, raw_high):
+        raise BridgeNotFound('PriestBridge loot policy tiles clipped')
+    nibbles=[]
+    for color, limit in ((raw_mask,15),(raw_high,3)):
+        r,g,b = color
+        nibble = round((r - 24)/14)
+        if not (0 <= nibble <= limit and abs(r-(24+14*nibble)) <= 7
+                and 170 <= g <= 230 and 40 <= b <= 100):
+            raise BridgeNotFound('PriestBridge loot quality mask invalid')
+        nibbles.append(nibble)
+    mask = nibbles[0] + 16*nibbles[1]
+    r,g,b = raw_flags
+    flags = round((r - 24)/14)
+    if not (0 <= flags <= 3 and abs(r-(24+14*flags)) <= 7
+            and 170 <= g <= 230 and 40 <= b <= 100):
+        raise BridgeNotFound('PriestBridge loot options invalid')
+    r,g,b = state
+    if g >= 190 and r < 65 and b < 70: status = 'ready'
+    elif b >= 205 and g >= 150 and r < 75: status = 'running'
+    elif r >= 190 and 95 <= g <= 180 and b < 80: status = 'blocked'
+    elif r >= 190 and g < 70 and b < 70: status = 'unsafe'
+    elif 40 <= min(r,g,b) and max(r,g,b) <= 120 and max(r,g,b)-min(r,g,b) <= 25:
+        status = 'disabled'
+    else: raise BridgeNotFound('PriestBridge loot filter state invalid')
+    return status, mask, flags
+
+
+def _loot_whitelist_signature(rgb: np.ndarray, x: int, y: int, scale: float,
+                              compact: bool) -> int | None:
+    """Read the 16-bit whitelist fingerprint; None means a legacy addon."""
+    yy = y + round(((64 if compact else 120) + 4) * scale)
+    values = []
+    for offset in (330, 344, 358, 372):
+        xx = x + round((offset + 4) * scale)
+        if not (0 <= xx < rgb.shape[1] and 0 <= yy < rgb.shape[0]):
+            return None
+        r, g, b = (int(v) for v in rgb[yy, xx, :3])
+        if (r, g, b) == (0, 0, 0) and not values:
+            return None  # old addon never sent the whitelist extension
+        nibble = round((r - 24) / 14)
+        if not (0 <= nibble <= 15 and abs(r - (24 + 14 * nibble)) <= 7
+                and 170 <= g <= 230 and 40 <= b <= 100):
+            raise BridgeNotFound('PriestBridge whitelist signature invalid')
+        values.append(nibble)
+    return sum(value << (4 * index) for index, value in enumerate(values))
+
+
+
+
+def _patrol_pose(rgb: np.ndarray, x: int, y: int, scale: float, compact: bool):
+    """Optional, checksummed position strip; old addons return all unknown.
+
+    12 payload bytes: signed X24, signed Y24 (decimeters), mapID16,
+    heading16, sequence8, checksum8. Each tile holds two color nibbles.
+    """
+    row_y = 52 if compact else 108
+    yy = y + round((row_y + 5) * scale)
+    def sample(px: int):
+        xx = x + round((px + 5) * scale)
+        if not (0 <= yy < rgb.shape[0] and 0 <= xx < rgb.shape[1]):
+            raise BridgeNotFound('PriestBridge patrol pose row clipped')
+        return tuple(int(v) for v in rgb[yy, xx, :3])
+    if yy < 0 or yy >= rgb.shape[0] or x + round(8*scale) >= rgb.shape[1]:
+        return (None,) * 5
+    r,g,b=sample(0)
+    if not (20 <= r <= 70 and 170 <= g <= 225 and 70 <= b <= 120):
+        return (None,) * 5
+    r,g,b=sample(14)
+    if 50 <= r <= 120 and 50 <= g <= 120 and 50 <= b <= 120:
+        return (None,) * 5
+    if not (r < 65 and g > 190 and b < 65):
+        raise BridgeNotFound('Invalid patrol position validity tile')
+    payload=[]
+    for i in range(12):
+        r,g,b=sample(14+(i+1)*14)
+        if not 195 <= b <= 230:
+            raise BridgeNotFound('Invalid patrol byte blue marker')
+        low=round(r*15/255)
+        high=round(g*15/255)
+        if abs(r - round(low*255/15)) > 9 or abs(g - round(high*255/15)) > 9:
+            raise BridgeNotFound('Invalid patrol byte color')
+        payload.append(high*16+low)
+    if sum(payload[:-1]) % 256 != payload[-1]:
+        raise BridgeNotFound('Patrol pose checksum mismatch')
+    def signed24(pos):
+        n=payload[pos] + 256*payload[pos+1] + 65536*payload[pos+2]
+        return (n - 16777216 if n >= 8388608 else n) / 10.0
+    x_pos=signed24(0)
+    y_pos=signed24(3)
+    map_id=payload[6]+256*payload[7]
+    facing=(payload[8]+256*payload[9])*6.283185307179586/65536
+    return x_pos,y_pos,map_id,facing,payload[10]
+
+
 def decode_bridge(rgb: np.ndarray) -> BridgeReading:
     if rgb.ndim != 3 or rgb.shape[2] < 3:
         raise ValueError('RGB image expected')
@@ -318,9 +677,39 @@ def decode_bridge(rgb: np.ndarray) -> BridgeReading:
     casting, err, seq = _status(rgb, x, y, scale)
     shield,pain,success,success_seq,target_seq,fortitude,inner_fire = _v08(rgb,x,y,scale,37 if compact else 84)
     exists, dead = _target_state(rgb, x, y, scale, 37 if compact else 84)
+    mb_range, pain_range, smite_range, shoot_range = _pull_ranges(rgb, x, y, scale, 37 if compact else 84)
+    visible, engaged, attacking, near8 = _mob_counts(rgb, x, y, scale, 37 if compact else 84)
+    tap_denied = _tap_denied(rgb, x, y, scale, 37 if compact else 84)
+    target_attacking = _target_attacking(rgb, x, y, scale, 37 if compact else 84)
+    well_fed, in_combat = _well_fed_state(rgb, x, y, scale, 37 if compact else 84)
+    gcd_active = _gcd_state(rgb, x, y, scale, 37 if compact else 84)
+    heal_casting = _heal_cast_start(rgb, x, y, scale, 37 if compact else 84)
+    player_dead = _player_dead_state(rgb, x, y, scale, compact)
+    wx,wy,wmap,wface,wtick = _patrol_pose(rgb, x, y, scale, compact)
+    loot_open,loot_slot,loot_close = _loot_counters(rgb, x, y, scale, compact)
+    loot_filter_state, loot_filter_mask, loot_filter_flags = _loot_filter(rgb, x, y, scale, compact)
+    whitelist_sig = (_loot_whitelist_signature(rgb, x, y, scale, compact)
+                     if loot_filter_state is not None else None)
     obs = Observation(hp, mana, target_hp, casting, err, seq,
                       shield, pain, success, success_seq, target_seq,
-                      fortitude, inner_fire, exists, dead)
+                      fortitude, inner_fire, exists, dead,
+                      mind_blast_range=mb_range, pain_range=pain_range,
+                      smite_range=smite_range, shoot_range=shoot_range,
+                      mobs_visible=visible, mobs_engaged=engaged,
+                      mobs_attacking=attacking, mobs_near8=near8,
+                      tap_denied=tap_denied, well_fed_aura=well_fed,
+                      target_attacking=target_attacking,
+                      player_in_combat=in_combat, gcd_active=gcd_active, heal_casting=heal_casting,
+                      player_world_x=wx, player_world_y=wy,
+                      player_world_map=wmap, player_world_facing=wface,
+                      position_tick=wtick,
+                      loot_open_seq=loot_open, loot_slot_seq=loot_slot,
+                      loot_close_seq=loot_close,
+                      loot_filter_state=loot_filter_state,
+                      loot_filter_mask=loot_filter_mask,
+                      loot_filter_flags=loot_filter_flags,
+                      loot_filter_whitelist_sig=whitelist_sig,
+                      player_dead=player_dead)
     return BridgeReading(obs, x, y, scale, 'compact' if compact else 'normal')
 
 

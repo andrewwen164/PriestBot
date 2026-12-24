@@ -15,12 +15,18 @@ ACTION_LABELS = {
     "pain": "Shadow Word: Pain",
     "smite": "Smite",
     "mind_blast": "Mind Blast (opener)",
+    "psychic_scream": "Psychic Scream (AoE fear, opt-in)",
     "wand": "Shoot (wand)",
+    "stop_wand": "Stop wand (/stopcasting macro)",
     "melee": "Melee / Start Attack",
     "drink": "Drink water",
+    "food": "Well Fed stat food (out of combat)",
     "next_target": "Target next enemy",
-    "clear_target": "Clear target",
+    "clear_target": "Clear target (/cleartarget)",
+    "last_target": "Target Last Target (corpse)",
+    "loot_interact": "Interact With Target (loot)",
     "move_forward": "Walk forward (hold)",
+    "turn_left": "Turn left (hold)",
     "turn_right": "Turn right (hold)",
 }
 
@@ -65,6 +71,15 @@ def normalize_binding(binding: str) -> str:
     return "+".join((*mods, base))
 
 
+def unsafe_clear_target_binding(binding: str) -> bool:
+    """Esc may open the game menu if no target remains; never automate it."""
+    try:
+        _, base = parse_binding(binding)
+    except ValueError:
+        return True
+    return base == 'esc'
+
+
 def validate_bindings(bindings: dict[str, str]) -> dict[str, str]:
     """Normalize and validate each binding; reject collisions and reserved shortcuts."""
     expected = set(ACTION_LABELS)
@@ -77,6 +92,9 @@ def validate_bindings(bindings: dict[str, str]) -> dict[str, str]:
             key = normalize_binding(bindings[action])
         except ValueError as exc:
             raise ValueError(f"Invalid key for {ACTION_LABELS[action]}: {exc}") from exc
+        if action == 'clear_target' and unsafe_clear_target_binding(key):
+            raise ValueError('Clear Target must use an in-game /cleartarget macro on a dedicated key, not Escape. '
+                             'Escape can open the WoW game menu when nothing is targeted.')
         if key in seen:
             raise ValueError(f"'{key}' is assigned to both {seen[key]} and {ACTION_LABELS[action]}. Give each action a unique key.")
         seen[key] = ACTION_LABELS[action]
