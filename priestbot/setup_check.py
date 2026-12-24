@@ -46,9 +46,9 @@ def _needed_keys(cfg: Config) -> dict[str, str]:
     keys = {}
     if cfg.loot:
         keys |= {"last_target": "Target Last Target", "interact": "Interact With Target"}
-    if cfg.search or cfg.walk or cfg.patrol:
+    if cfg.search or cfg.walk or cfg.patrol or (cfg.loot and cfg.loot_walk):
         keys |= {"turn_left": "Turn Left", "turn": "Turn Right"}
-    if cfg.walk or cfg.patrol:
+    if cfg.walk or cfg.patrol or (cfg.loot and cfg.loot_walk):
         keys |= {"forward": "Move Forward"}
     return {action: name for action, name in keys.items() if action not in cfg.disabled}
 

@@ -51,8 +51,8 @@ SPELL_GROUPS = (
         ("turn_left", "Used to look around and face the enemy"),
         ("forward", "Walks to enemies and along your route"),
         ("jump", "Gets over small obstacles"),
-        ("last_target", "Selects the corpse to loot"),
-        ("interact", "Opens the corpse"))),
+        ("last_target", "Selects the body to loot"),
+        ("interact", "Walks to the body and opens it"))),
 )
 SLIDERS = (  # config field, title, sentence
     ("shield_below", "Emergency shield", "Cast Power Word: Shield in a fight when health drops below"),
@@ -245,10 +245,11 @@ class App:
 
     def _build_looting(self, page) -> None:
         ui.label(page, "Looting", 15, bold=True).pack(fill="x")
-        ui.label(page, "After a kill, PriestBot opens the corpse if it is close enough and takes only what you choose "
-                       "here. It never walks to a corpse. It switches off WoW's own Auto Loot, so that these rules decide.",
+        ui.label(page, "After a kill, PriestBot walks to the body and takes only what you choose here. It "
+                       "switches off WoW's own Auto Loot, so that these rules decide.",
                  10, ui.MUTED, wrap=560).pack(fill="x", pady=(0, ui.px(10)))
-        self.loot_draft = {"loot": self.cfg.loot, "loot_money": self.cfg.loot_money, "loot_quest": self.cfg.loot_quest}
+        self.loot_draft = {"loot": self.cfg.loot, "loot_money": self.cfg.loot_money, "loot_quest": self.cfg.loot_quest,
+                           "loot_walk": self.cfg.loot_walk}
         self.quality_draft = set(self.cfg.loot_quality)
 
         def flag(name):
@@ -264,6 +265,8 @@ class App:
             return change
         box = ui.card(page)
         self._switch_row(box, "Loot my kills", "", self.cfg.loot, flag("loot"))
+        self._switch_row(box, "Walk to the body", "Uses WoW's click-to-move, which the addon turns on only while a dead "
+                         "enemy is selected.", self.cfg.loot_walk, flag("loot_walk"))
         box = ui.card(page)
         ui.label(box, "Always take", 11, bold=True).pack(fill="x")
         self._switch_row(box, "Money", "", self.cfg.loot_money, flag("loot_money"))

@@ -78,6 +78,17 @@ class Bot:
                 self.stop.wait(POLL_S)
         finally:
             self._walk(None)
+            self._end_game_walk()
+
+    def _end_game_walk(self) -> None:
+        """WoW may be walking us to a body. Stopping has to stop that too."""
+        keys = self.keys.all()
+        decision = self.engine.looter.stop_walking(keys) if self.live else None
+        if decision and self.focused():
+            try:
+                self.send(decision.action, keys[decision.action])
+            except FocusLost:
+                pass
 
     def _walk(self, key: str | None) -> None:
         """Hold this forward key, or none."""

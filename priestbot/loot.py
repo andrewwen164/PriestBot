@@ -59,7 +59,7 @@ def _table(cfg: Config) -> str:
     items = usable_items(cfg.loot_items)
     names = [json.dumps(v.lower()) for v in items if not v.startswith(("item:", "contains:", "pattern:"))]
     return (f"enabled = {str(cfg.loot).lower()}, money = {str(cfg.loot_money).lower()}, "
-            f"quest = {str(cfg.loot_quest).lower()},\n"
+            f"quest = {str(cfg.loot_quest).lower()}, walk = {str(cfg.loot_walk).lower()},\n"
             f"    quality = {{{', '.join(f'[{q}] = true' for q in sorted(cfg.loot_quality))}}},\n"
             f"    ids = {{{', '.join(f'[{v[5:]}] = true' for v in items if v.startswith('item:'))}}},\n"
             f"    names = {{{', '.join(f'[{n}] = true' for n in names)}}},\n"

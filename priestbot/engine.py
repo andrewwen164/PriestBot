@@ -17,15 +17,16 @@ from typing import Callable
 
 from . import patrol
 from .config import Config
+from .looting import Looter
 from .movement import LOOK_ANGLE, LOOKS, Decision, Mover
 from .protocol import State
 
 OFFENSIVE = {"mind_blast", "pain", "mind_flay", "devouring_plague",
              "vampiric_embrace", "sw_death", "wand"}
-NEEDS_STANDING = {"mind_blast", "mind_flay", "heal", "wand", "drink", "food", "interact"}
+NEEDS_STANDING = {"mind_blast", "mind_flay", "heal", "wand", "drink", "food"}
 # How long the game gets to react to a press before it counts as ignored.
 REACTION_S = {"next_target": .4, "wand": 1.5, "drink": 2.5, "food": 2.5,
-              "last_target": .6, "interact": 2.0}
+              "last_target": .6}
 DEFAULT_REACTION_S = .8
 # Only used if the client hides which spell went off, so the addon cannot time it.
 HIDDEN_COOLDOWN_S = {"mind_blast": 8, "devouring_plague": 24, "vampiric_embrace": 30,
@@ -35,13 +36,13 @@ STUCK_S = 15.0
 NO_TARGET_STOP_S = 300.0
 MAX_IGNORED = 10
 MAX_TURNS = 8
-LOOT_GIVE_UP_S = 15.0
 MAX_UNREACHABLE = 12      # in a row, then something is wrong
 WALKING_TAB_S = .75       # how often to look for enemies while walking
 PATROL_LOOK_YARDS = 60.0  # then stop and look all around
 POSITION_WAIT_S = 8.0
 EAT_S = 12.0              # sitting time a stat food needs, with a margin
-MOVES = ("turn", "turn_left", "jump")
+SIGHTING_S = 1.0          # how often to note where the enemy is, for looting
+MOVES = ("turn", "turn_left", "jump", "forward", "interact")  # they watch their own effect
 NEVER = float("-inf")
 
 
@@ -58,6 +59,8 @@ class ShadowEngine:
         self.cfg = config
         self.can_move = look is not None
         self.mover = Mover(look or (lambda: None))
+        self.looter = Looter(config, self.mover)
+        self.sighted_at = NEVER
         self.follower: patrol.Follower | None = None
         self.patrolling = False              # walking the route right now
         self.walked, self.walked_from = 0.0, None
@@ -85,8 +88,6 @@ class ShadowEngine:
         self.no_target_since: float | None = None
         self.target_lost_at = NEVER
         self.had_target = False
-        self.killed_at = NEVER               # a corpse is waiting to be looted
-        self.loot_tries = 0
         self._new_target(0.0, 1.0)
 
     def _new_target(self, now: float, hp: float) -> None:
@@ -111,6 +112,8 @@ class ShadowEngine:
         """Tell the engine that a key really was sent."""
         if action not in MOVES:
             self.pending = self.last_press = Press(action, now, state)
+        else:
+            self.last_press = None  # an error that follows is not about a spell
         if self.want_turn and action in ("turn", "turn_left"):
             self.turns += 1
             self.want_turn = False
@@ -176,11 +179,12 @@ class ShadowEngine:
             return
         if self.pulled and (s.target_dead or s.target_exists is False):
             self.pulled = False
-            self.killed_at, self.loot_tries = now, 0
+            self.looter.killed(s, now)
         if s.loot_seq != old.loot_seq:
-            self.killed_at = NEVER  # looted
+            self.looter.finish()  # looted
         if s.target_seq != old.target_seq:
             self._new_target(now, s.target_hp)
+            self.looter.seen = None
             self.skip_seq = None
         if s.success_seq != old.success_seq:
             self._on_success(s, now)
@@ -197,8 +201,6 @@ class ShadowEngine:
             return True
         if p.action in ("next_target", "last_target"):
             return s.target_seq != b.target_seq
-        if p.action == "interact":
-            return s.loot_open or s.loot_seq != b.loot_seq or s.combat
         if p.action == "drink":
             return s.drinking or s.combat
         if p.action == "food":
@@ -226,8 +228,8 @@ class ShadowEngine:
             self._lock(p.action, now + (5 if count < 3 else 120))
         elif p.action == "wand":
             self._lock("wand", now + 5)  # a second press could switch it off
-        elif p.action in ("last_target", "interact"):
-            self.loot_tries += 1
+        elif p.action == "last_target":
+            self.looter.finish()
         else:
             self.ignored += 1
             self._lock(p.action, now + 1)
@@ -246,6 +248,7 @@ class ShadowEngine:
     def _decide(self, s: State, keys, now: float) -> Decision:
         self._can_turn = self.can_move and _plain(keys, "turn", "turn_left")
         self._can_walk = self.cfg.walk and self._can_turn and _plain(keys, "forward")
+        self._can_walk_to_loot = self._can_turn and _plain(keys, "forward")
         self._observe(s, now)
         if s.player_dead or s.hp <= 0:
             return Decision(None, "You died", stop=True)
@@ -273,6 +276,9 @@ class ShadowEngine:
         live = self._target_is_live(s)
         engaged = s.combat or (live and self.pulled)
         self._track_target(live, now)
+        stopping = None if self.looter.waiting and not engaged else self.looter.stop_walking(keys)
+        if stopping:
+            return stopping
         if engaged:
             self.resting = False
             rescue = self._survive(s, can, now)
@@ -281,7 +287,8 @@ class ShadowEngine:
         else:
             self.healing = False
             self.passed_over = 0
-            prep = self._loot(s, can, now) or self._prepare(s, can, now)
+            prep = (self.looter.step(s, can, self._can_walk_to_loot, now)
+                    or self.looter.stop_walking(keys) or self._prepare(s, can, now))
             if prep:
                 return prep
         if not live:
@@ -332,22 +339,6 @@ class ShadowEngine:
                 return Decision("shadowform", "Leaving Shadowform to heal")
         return None
 
-    def _loot(self, s: State, can, now: float) -> Decision | None:
-        """Loot the last kill if it is close enough. Never walks to it."""
-        if s.loot_open:
-            return Decision(None, "Looting") if now - self.killed_at < LOOT_GIVE_UP_S else None
-        if (not self.cfg.loot or not s.loot_rules or s.loot_blocked or self.loot_tries >= 2
-                or now - self.killed_at > LOOT_GIVE_UP_S):
-            self.killed_at = NEVER
-            return None
-        if s.target_exists and s.target_dead:
-            if can("interact"):
-                return Decision("interact", "Looting")
-        elif s.target_exists is False and can("last_target") and can("interact"):
-            return Decision("last_target", "Selecting the corpse to loot")
-        self.killed_at = NEVER  # something alive is selected, or a key is missing
-        return None
-
     def _prepare(self, s: State, can, now: float) -> Decision | None:
         """Out of combat: rest first, then buffs."""
         cfg = self.cfg
@@ -384,7 +375,7 @@ class ShadowEngine:
         return None
 
     def _search(self, s: State, can, now: float) -> Decision:
-        if s.combat and s.target_seq != self.skip_seq and now - self.target_lost_at < (3 if now - self.killed_at < 3 else 1.5):
+        if s.combat and s.target_seq != self.skip_seq and now - self.target_lost_at < (3 if now - self.looter.killed_at < 3 else 1.5):
             return Decision(None, "Target down, checking whether combat is over")
         if now - self.no_target_since > NO_TARGET_STOP_S:
             return Decision(None, "No enemy found for five minutes", stop=True)
@@ -462,6 +453,11 @@ class ShadowEngine:
         if now - self.progress_at > STUCK_S:
             self._skip(s)
             return Decision(None, "Target is not losing health, moving on")
+        if self.pulled and s.pose and self.cfg.loot and self.cfg.loot_walk and now - self.sighted_at > SIGHTING_S:
+            self.sighted_at = now
+            angle = self.mover.look()
+            if angle is not None:
+                self.looter.seen = s.pose.facing + angle
         if self.want_turn:
             if now < self.mover.settled_at:
                 return Decision(None, "Turning to face the target")

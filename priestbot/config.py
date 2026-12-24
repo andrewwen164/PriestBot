@@ -54,6 +54,7 @@ class Config:
     scream: bool = True    # Psychic Scream when several enemies attack
     stat_food: bool = False  # keep the Well Fed buff up
     loot: bool = True
+    loot_walk: bool = True  # walk to a body that is out of reach
     loot_quality: list[int] = field(default_factory=lambda: [2, 3, 4, 5])  # green and better
     loot_money: bool = True
     loot_quest: bool = True

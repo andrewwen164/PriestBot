@@ -1,4 +1,4 @@
-# PriestBot 1.2
+# PriestBot 1.3
 
 Plays a level 40 Shadow Priest in WoW Forever: finds a target, walks into range, runs the rotation,
 loots, rests and repeats. It can patrol a route you recorded.
@@ -36,9 +36,16 @@ It walks in straight lines and cannot see walls, cliffs or water.
 
 ## Looting
 
-After a kill PriestBot targets the corpse, interacts with it, and the addon takes what the **Looting**
-screen allows: money, quest items, whole qualities, and items by name, ID or `contains:text`. It never
-walks to a corpse. It needs keys for **Target Last Target** and **Interact With Target** in WoW.
+After a kill PriestBot targets the body, walks to it, opens it, and the addon takes what the **Looting**
+screen allows: money, quest items, whole qualities, and items by name, ID or `contains:text`.
+It needs keys for **Target Last Target** and **Interact With Target** in WoW.
+
+To walk to a body, the addon turns on WoW's click-to-move while an unlooted body is selected, then puts
+your own setting back. If WoW does not move you, PriestBot walks up to 40 yards toward the place where
+the enemy was last seen and tries to loot on the way. That needs a readable position and keys for turning
+and moving forward. It gives up after 25 seconds, when something blocks the way, or when you are attacked.
+**Walk to the body** on the Looting screen turns this off.
+
 The rules live in the addon, so after changing them type `/reload`. The addon switches off WoW's own Auto
 Loot, which you can turn on again in WoW if you stop using this. If an item does not fit or cannot
 be read, PriestBot says so and looting pauses until your bags change.
@@ -96,6 +103,7 @@ python tools/build_release.py
 | `priestbot/movement.py`, `priestbot/patrol.py` | Decide where to turn and walk |
 | `priestbot/motor.py` | Holds the movement keys and finds the nameplate |
 | `priestbot/bot.py` | Connects screen, engine and keyboard |
+| `priestbot/looting.py` | Gets to the body and opens it |
 | `priestbot/loot.py` | Writes your loot rules into the addon |
 | `priestbot/setup_check.py` | The checklist |
 | `priestbot/app.py`, `priestbot/widgets.py` | The window |

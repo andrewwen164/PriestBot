@@ -3,7 +3,7 @@ import pytest
 
 from priestbot.config import Config
 from test_rotation import play
-from wow_sim import Game
+from wow_sim import Game, World
 
 LOOT = [("coin", 0), ("Ruined Pelt", 0), ("Linen Cloth", 1), ("Green Belt", 2), ("Quest Paw", 1), ("Recipe: Stew", 1)]
 
@@ -60,3 +60,62 @@ def test_wow_auto_loot_stays_off_while_the_rules_are_on():
     game.fire("CVAR_UPDATE", "autoLootDefault", "1")
     assert game.auto_loot == "0"
     assert Game(rules=Config(loot=False)).auto_loot == "1"
+
+
+@pytest.mark.parametrize("click_to_move", [True, False])
+@pytest.mark.parametrize("latency", [.05, .3])
+@pytest.mark.parametrize("spot", [(28, 0), (-22, 12), (3, 0)])
+def test_walks_to_the_body(click_to_move, latency, spot):
+    """The enemy dies where it stood. If WoW does not walk there, the bot does."""
+    cfg = Config()
+    game = World([spot], rules=cfg, loot=LOOT, click_to_move=click_to_move, latency=latency)
+    play(game, 60, cfg=cfg, motor=game)
+    assert game.kills == 1 and "Green Belt" in game.taken
+    assert not game.held and game.cvars["autoInteract"] == "0"  # the player's own setting is back
+
+
+def test_does_not_walk_to_the_body_when_switched_off():
+    cfg = Config(loot_walk=False)
+    game = World([(28, 0)], rules=cfg, loot=LOOT)
+    play(game, 60, cfg=cfg, motor=game)
+    assert game.kills == 1 and game.taken == [] and game.path == []
+
+
+@pytest.mark.parametrize("click_to_move", [True, False])
+def test_a_body_behind_a_wall_is_left_behind(click_to_move):
+    cfg = Config()
+    game = World([(28, 0), (-20, 3)], walls=[(12, 0, 4)], rules=cfg, loot=LOOT, click_to_move=click_to_move)
+    play(game, 120, cfg=cfg, motor=game)
+    assert game.kills == 2 and not game.held and game.going_to is None
+
+
+@pytest.fixture
+def on_the_way():
+    """A bot and its game, stopped while WoW walks to the body."""
+    cfg = Config()
+    game = World([(29, 0)], rules=cfg, loot=LOOT)
+    bot = play(game, 1, cfg=cfg, motor=game)
+    while not (game.going_to and game.x > 6):
+        assert game.now < 200
+        steps(game, bot, 1)
+    return game, bot
+
+
+def steps(game, bot, count):
+    for _ in range(count):
+        game.advance(.05)
+        bot.step()
+
+
+def test_an_attack_on_the_way_to_the_body_stops_the_walk(on_the_way):
+    game, bot = on_the_way
+    game.combat = True
+    steps(game, bot, 8)
+    assert game.going_to is None
+
+
+def test_stopping_the_bot_stops_the_walk(on_the_way):
+    game, bot = on_the_way
+    bot.stop.set()
+    bot.run()
+    assert game.going_to is None

@@ -1,4 +1,4 @@
--- PriestBridge v1.2.0: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.3.0: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
 -- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
@@ -10,7 +10,7 @@
 
 -- PriestBot replaces this block with your loot rules when it installs the addon.
 -- LOOT_RULES_BEGIN
-local LOOT = {enabled = false, signature = 0, money = true, quest = true,
+local LOOT = {enabled = false, signature = 0, money = true, quest = true, walk = false,
               quality = {}, ids = {}, names = {}, contains = {}, patterns = {}}
 -- LOOT_RULES_END
 
@@ -375,6 +375,7 @@ end
 -- Looting: when a loot window opens, take what the rules allow and close it
 ---------------------------------------------------------------------------
 local lootOpen, lootBlocked, lootSeq = false, false, 0
+local bodyDone -- the selected body has been looted
 do
     local started, waitingFor, visit = false, nil, 0
 
@@ -455,7 +456,10 @@ do
         end
     end
     function handlers.LOOT_CLOSED()
-        if lootOpen then lootSeq = (lootSeq + 1) % 16 end
+        if lootOpen then
+            lootSeq = (lootSeq + 1) % 16
+            bodyDone = targetSeq
+        end
         lootOpen, started, waitingFor, visit = false, false, nil, visit + 1
     end
     -- WoW's own Auto Loot would take everything before the rules apply.
@@ -467,6 +471,28 @@ do
         end
     end
     function handlers.BAG_UPDATE_DELAYED() lootBlocked = false end
+end
+
+-- With click-to-move on, "Interact With Target" walks to a body and loots it. It is
+-- on only while a dead enemy that you have not looted is selected, then your own
+-- setting comes back.
+local walkToBody
+do
+    local before
+    local function set(value)
+        return pcall((C_CVar and C_CVar.SetCVar) or SetCVar, 'autoInteract', value)
+    end
+    function walkToBody(wanted)
+        if not wanted or bodyDone ~= targetSeq then bodyDone = nil end
+        wanted = wanted and not bodyDone and LOOT.enabled and LOOT.walk
+        if wanted and before == nil then
+            local ok, value = read((C_CVar and C_CVar.GetCVar) or GetCVar, 'autoInteract')
+            if ok and set('1') then before = value or '0' end
+        elseif not wanted and before ~= nil then
+            if set(before) then before = nil end
+        end
+    end
+    function handlers.PLAYER_LOGOUT() walkToBody(false) end
 end
 
 local function markKeysDirty() keysDirty = true end
@@ -672,6 +698,7 @@ local function collect()
             v.target_attackable = NO
         end
     end
+    walkToBody(v.target_dead == YES and v.player_dead == 0 and v.combat == 0)
     v.shadowform, v.shield = shadowformState(), buffFor('shield')
     v.inner_fire, v.fortitude = buffFor('inner_fire'), buffFor('fortitude')
     v.drinking = flag(hasBuff('Drink') == YES or hasBuff('Refreshment') == YES)
@@ -771,6 +798,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.2.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.3.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

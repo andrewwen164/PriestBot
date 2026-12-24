@@ -1,4 +1,4 @@
 {
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Level 40 Shadow rotation driven by the game's own global cooldown, cast and channel state, with guided setup, looting and Discord alerts."
 }

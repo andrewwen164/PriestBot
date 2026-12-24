@@ -104,6 +104,7 @@ class Game:
         self.bags_full, self.drop_target = bags_full, drop_target
         self.window = None          # the open loot window
         self.corpse = None
+        self.cvars = {"autoInteract": "0", "nameplateShowEnemies": "1"}
         self.auto_loot, self.item_info = "1", {}
         self.taken, self.bad_interacts = [], 0
         self.attackers = None       # overrides what the nameplates show
@@ -179,10 +180,13 @@ class Game:
         g.CloseLoot = wrap(self._close_loot)
         g.GetLootSlotLink = wrap(lambda slot: f"item:7:{self.window[slot - 1][0]}")
         g.GetItemInfo = wrap(lambda link: (link, link, self.item_info.get(link.split(":")[2])))
-        g.GetCVar = wrap(lambda _: self.auto_loot)
+        g.GetCVar = wrap(lambda name: self.auto_loot if name == "autoLootDefault" else self.cvars.get(name))
 
-        def set_cvar(_, value):
-            self.auto_loot = value
+        def set_cvar(name, value):
+            if name == "autoLootDefault":
+                self.auto_loot = value
+            else:
+                self.cvars[name] = value
         g.SetCVar = wrap(set_cvar)
         self.extra_api(g, table, wrap)
 
@@ -366,12 +370,14 @@ class World(Game):
     SPEED, REACH, SEES = 7.0, 30.0, 40.0
     KEYS = {"TURNLEFT": "LEFT", "TURNRIGHT": "RIGHT", "MOVEFORWARD": "W", "JUMP": "SPACE"}
 
-    def __init__(self, mobs=(), walls=(), show_position=True, **options):
+    def __init__(self, mobs=(), walls=(), show_position=True, click_to_move=True, **options):
         self.mobs = [list(mob) for mob in mobs]
         self.walls = walls              # (x, y, radius)
         self.show_position = show_position
         self.x = self.y = self.facing = 0.0
         self.held = set()
+        self.click_to_move = click_to_move  # whether this client walks to a body by itself
+        self.body = self.going_to = None
         self.selected = None
         self.path, self.jumped = [], 0
         self.walking = False
@@ -419,16 +425,34 @@ class World(Game):
             self.fire("UI_ERROR_MESSAGE", 1, "Out of range." if self.distance() > self.REACH
                       else "Target needs to be in front of you.")
         else:
-            super().press(key)
+            if key == "w":
+                self.going_to = None
+            elif key == "f" and self.corpse and self.mob <= 0:
+                if hypot(self.body[0] - self.x, self.body[1] - self.y) <= 5:
+                    super().press(key)
+                elif self.click_to_move and self.cvars["autoInteract"] == "1":
+                    self.going_to = self.body
+                else:
+                    self.fire("UI_ERROR_MESSAGE", 1, "You are too far away!")
+            else:
+                super().press(key)
 
     def _hit(self, damage):
         kills = self.kills
         super()._hit(damage)
         if self.kills > kills:
             self.mobs = [m for m in self.mobs if m is not self.selected]
+            self.body = self.selected
 
     def advance(self, dt):
-        step = self.SPEED * dt if "w" in self.held else 0
+        if "w" in self.held:
+            self.going_to = None
+        if self.going_to:
+            self.facing += self._angle(self.going_to)
+            if hypot(self.going_to[0] - self.x, self.going_to[1] - self.y) < 4:
+                self.going_to = None
+                super().press("f")
+        step = self.SPEED * dt if "w" in self.held or self.going_to else 0
         if step:
             x, y = self.x + cos(self.facing) * step, self.y + sin(self.facing) * step
             if all(hypot(x - w[0], y - w[1]) > w[2] for w in self.walls):
@@ -454,8 +478,10 @@ class World(Game):
         return None if at is None else angle_of(at, 1920, 1080)
 
     def turn(self, key, seconds):
+        if key == "w":
+            self.going_to = None
         for _ in range(max(1, round(seconds / .01))):
-            self.facing += {"left": 1, "right": -1}[key] * pi * .01
+            self.facing += {"left": 1, "right": -1}.get(key, 0) * pi * .01
             self.advance(.01)
 
     def hold(self, key, down):
