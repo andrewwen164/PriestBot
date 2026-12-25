@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from priestbot.config import Config
-from priestbot.engine import ShadowEngine
+from priestbot.engine import NEVER, ShadowEngine
 from priestbot.protocol import ACTIONS, COOLDOWN_ACTIONS, State
 
 KEYS = {a: "x" for a in ACTIONS}
@@ -156,3 +156,26 @@ def test_stat_food_is_not_wasted_if_it_gives_no_buff():
         if d.stop:
             break
     assert eaten == 2
+
+
+def test_a_shield_that_still_holds_is_not_replaced():
+    e = ShadowEngine(Config())
+    held = replace(FIGHT, shield=None, hp=.9)
+    decide(held, engine=e)
+    e.pulled, e.shielded_at = True, 80.0  # Weakened Soul ended at 95
+    assert decide(held, engine=e, now=100.1).action == "mind_blast"
+    assert decide(replace(held, hp=.85), engine=e, now=100.2).action == "shield"
+    e.hurt_at = NEVER
+    assert decide(replace(held, hp=.85), engine=e, now=111.0).action == "shield"
+
+
+def test_walks_a_little_into_range():
+    e = ShadowEngine(Config(), look=lambda: 0.0)
+    keys = {**KEYS, "turn": "a", "turn_left": "b", "forward": "w"}
+    far = replace(FIGHT, combat=False, target_hp=1, in_range=False)
+    near = replace(far, in_range=True)
+    for now in (100.0, 100.4, 100.8):
+        d = decide(far, keys, engine=e, now=now)
+    assert d.walk
+    assert decide(near, keys, engine=e, now=101.0).walk
+    assert not decide(near, keys, engine=e, now=101.4).walk

@@ -227,13 +227,12 @@ class ScreenReader:
 
     def read(self) -> State:
         if self.area is not None:
+            # Something may cover the squares that mark the strip, but the bars and
+            # tiles have their own checks, so the known place is enough.
             try:
-                rgb = self._grab(self.area)
-                if _find_marker(rgb) == self.marker:
-                    return decode(rgb, self.marker)[0]
+                return decode(self._grab(self.area), self.marker)[0]
             except BridgeNotFound:
-                pass
-            self.area = None  # moved or covered: look at the whole desktop again
+                pass  # moved or covered: look at the whole desktop
         desktop = self.sct.monitors[0]
         state, m = decode(self._grab(desktop))
         margin = 4

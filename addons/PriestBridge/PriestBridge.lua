@@ -1,4 +1,4 @@
--- PriestBridge v1.5.0: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.6.0: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
 -- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
@@ -220,6 +220,8 @@ local function scanKeys()
             end
         end
     end
+    -- Priests have one form, so the first button of the stance bar is Shadowform.
+    keys.shadowform = keys.shadowform or keyFor('SHAPESHIFTBUTTON1')
     keys.next_target = keyFor('TARGETNEARESTENEMY')
     keys.turn = keyFor('TURNRIGHT')
     keys.last_target = keyFor('TARGETLASTTARGET')
@@ -589,7 +591,7 @@ end
 -- A marker on the target's nameplate, so PriestBot sees where to walk
 ---------------------------------------------------------------------------
 do
-    local shownOn
+    local shown -- the marker itself: WoW hands a nameplate's frame on to other enemies
     local function markerOf(plate)
         local owner = plate.UnitFrame or plate
         if owner.PriestBridgeMarker then return owner.PriestBridgeMarker end
@@ -604,18 +606,20 @@ do
         owner.PriestBridgeMarker = marker
         return marker
     end
-    local function setShown(plate, shown)
-        for _, t in ipairs(markerOf(plate)) do
-            if shown then t:Show() else t:Hide() end
+    local function setShown(marker, on)
+        for _, t in ipairs(marker) do
+            if on then t:Show() else t:Hide() end
         end
     end
     local function refresh()
         local ok, plate = read(C_NamePlate and C_NamePlate.GetNamePlateForUnit, 'target')
         if not ok or tri(UnitCanAttack, 'player', 'target') ~= YES then plate = nil end
-        if plate == shownOn then return end
-        if shownOn then pcall(setShown, shownOn, false) end
-        shownOn = nil
-        if plate and pcall(setShown, plate, true) then shownOn = plate end
+        local made, marker = pcall(markerOf, plate)
+        if not made then marker = nil end
+        if marker == shown then return end
+        if shown then pcall(setShown, shown, false) end
+        shown = nil
+        if marker and pcall(setShown, marker, true) then shown = marker end
     end
     local bumpTarget = handlers.PLAYER_TARGET_CHANGED
     function handlers.PLAYER_TARGET_CHANGED() bumpTarget(); refresh() end
@@ -628,6 +632,7 @@ end
 local ROOT = CreateFrame('Frame', 'PriestBridgeFrame', UIParent)
 ROOT:SetSize(160, 88)
 ROOT:SetFrameStrata('TOOLTIP')
+ROOT:SetFrameLevel(9000) -- above the tooltip of an enemy under the mouse, which opens in this corner
 local CORNERS = {
     bottomright = {'BOTTOMRIGHT', -12, 12}, bottomleft = {'BOTTOMLEFT', 12, 12},
     topright = {'TOPRIGHT', -12, -12}, topleft = {'TOPLEFT', 12, -12},
@@ -803,6 +808,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.5.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.6.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

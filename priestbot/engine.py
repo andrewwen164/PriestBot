@@ -32,6 +32,8 @@ DEFAULT_REACTION_S = .8
 HIDDEN_COOLDOWN_S = {"mind_blast": 8, "devouring_plague": 24, "vampiric_embrace": 30,
                      "sw_death": 18, "shield": 4, "psychic_scream": 30}
 WEAKENED_SOUL_S = 15.0
+SHIELD_S = 30.0
+IN_RANGE_WALK_S = .3      # walk on a little, because the enemy may step back
 STUCK_S = 15.0
 NO_TARGET_STOP_S = 300.0
 MAX_IGNORED = 10
@@ -79,6 +81,8 @@ class ShadowEngine:
         self.locked: dict[str, float] = {}   # action -> do not try before
         self.failures: dict[str, int] = {}
         self.shielded_at = NEVER
+        self.hurt_at = NEVER                 # last time health went down
+        self.near_since: float | None = None  # in range while still walking there
         self.resting = False
         self.healing = False
         self.saving_mana = False
@@ -180,6 +184,8 @@ class ShadowEngine:
         if self.pulled and (s.target_dead or s.target_exists is False):
             self.pulled = False
             self.looter.killed(s, now)
+        if s.hp < old.hp - .003:
+            self.hurt_at = now
         if s.loot_seq != old.loot_seq:
             self.looter.finish()  # looted
         if s.target_seq != old.target_seq:
@@ -319,6 +325,10 @@ class ShadowEngine:
     def _shield_available(self, s: State, can, now: float) -> bool:
         return (can("shield") and s.shield is not True
                 and now - self.shielded_at >= WEAKENED_SOUL_S)
+
+    def _shield_is_gone(self, s: State, now: float) -> bool:
+        """WoW may hide buffs in a fight. But while the shield holds, health does not drop."""
+        return s.shield is False or self.hurt_at > self.shielded_at or now - self.shielded_at > SHIELD_S
 
     def _survive(self, s: State, can, now: float) -> Decision | None:
         cfg = self.cfg
@@ -476,7 +486,13 @@ class ShadowEngine:
             return Decision(None, "Looking for the enemy that attacks you")
         far = s.in_range is False or now < self.far_until
         if far and not engaged and self._can_walk:
+            self.near_since = None
             return self._approach(s, can, now)
+        if self.walking and not engaged and s.in_range:
+            self.near_since = self.near_since or now
+            if now - self.near_since < IN_RANGE_WALK_S:
+                return Decision(None, "Walking to the target", walk=True)
+        self.near_since = None
         if s.moving and now - self.stopped_walking_at < .6:
             return Decision(None, "Stopping to cast")
         if now < self.offense_after:
@@ -491,7 +507,8 @@ class ShadowEngine:
         if not (has_wand and s.target_hp <= cfg.wand_finish_below):
             spend = not self.saving_mana
             # Hits delay Mind Blast and cut Mind Flay short, unless a shield takes them.
-            if engaged and spend and cfg.shield_in_fight and self._shield_available(s, can, now):
+            if (engaged and spend and cfg.shield_in_fight and self._shield_is_gone(s, now)
+                    and self._shield_available(s, can, now)):
                 return Decision("shield", "Protecting your casts")
             if spend and can("mind_blast"):
                 return Decision("mind_blast", "Mind Blast is ready")

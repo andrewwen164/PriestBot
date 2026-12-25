@@ -38,7 +38,7 @@ local function widget(kind, parent)
     w.shown = true
     function w:Show() self.shown = true end
     function w:Hide() self.shown = false end
-    for _, n in ipairs({'SetFrameStrata', 'ClearAllPoints', 'SetAllPoints', 'SetStatusBarTexture',
+    for _, n in ipairs({'SetFrameStrata', 'SetFrameLevel', 'ClearAllPoints', 'SetAllPoints', 'SetStatusBarTexture',
                         'SetIgnoreParentScale', 'SetScale'}) do
         w[n] = function() end
     end

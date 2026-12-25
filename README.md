@@ -1,4 +1,4 @@
-# PriestBot 1.5
+# PriestBot 1.6
 
 Plays a level 40 Shadow Priest in WoW Forever: finds a target, walks into range, runs the rotation,
 loots, rests and repeats. It can patrol a route you recorded.
@@ -76,7 +76,7 @@ be read, PriestBot says so and looting pauses until your bags change.
 | When | Press |
 |---|---|
 | Before a pull | Rest if low, then Shadowform, Inner Fire, Fortitude, Power Word: Shield |
-| In a fight, when Weakened Soul is gone | Power Word: Shield, unless saving mana or finishing with the wand |
+| In a fight, when the shield broke and Weakened Soul is gone | Power Word: Shield, unless saving mana or finishing with the wand |
 | Always first | Mind Blast when ready |
 | | Shadow Word: Pain when missing |
 | Below 90% health | Vampiric Embrace |
