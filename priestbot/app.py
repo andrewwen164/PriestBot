@@ -12,22 +12,25 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-from . import __version__, notify, patrol, widgets as ui
+from . import __version__, flight, notify, patrol, widgets as ui
 from .bot import Bot, Watcher
 from .config import Config
 from .keybindings import ACTION_LABELS, binding_from_event, normalize_binding
 from .loot import QUALITIES, USEFUL_ITEMS, parse_items, signature
+from .scorecard import describe
 from .overlay import HotkeyFilter, Overlay
 from .protocol import State
 from .setup_check import DONE, TODO, WARNING, Setup, addon_is_current, next_step, steps
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOG_PATH = ROOT_DIR / "priestbot.log"
+RECORDINGS = ROOT_DIR / "recordings"
+SHOWN_SESSIONS = 10
 WINDOWS = sys.platform == "win32"
 TURN_S = .3  # when turning without the walking support, in background mode
 NOTICE_S = 6.0  # how long the overlay shows an answer about the route
-HOTKEYS = {"f8": "toggle", "f6": "record", "shift+f6": "patrol", "f7": "overlay"}
-SCREENS = ("Play", "Spells", "Moving", "Looting", "Settings", "Help")
+HOTKEYS = {"f8": "toggle", "f6": "record", "shift+f6": "patrol", "f7": "overlay", "shift+f7": "mark"}
+SCREENS = ("Play", "Spells", "Moving", "Looting", "Sessions", "Settings", "Help")
 
 SPELL_GROUPS = (
     ("Attacks", (
@@ -76,8 +79,8 @@ class App:
         root.configure(bg=ui.BG)
         ui.set_scale(root)
         height = min(ui.px(790), root.winfo_screenheight() - ui.px(90))
-        root.geometry(f"{ui.px(640)}x{height}")
-        root.minsize(ui.px(560), ui.px(520))
+        root.geometry(f"{ui.px(740)}x{height}")
+        root.minsize(ui.px(720), ui.px(520))
         self.cfg = Config.load()
         self.cfg.save()
         self.events: queue.Queue = queue.Queue()
@@ -95,6 +98,7 @@ class App:
         self.capturing: str | None = None
         self.live = False  # the current run presses keys
         self.recorder: patrol.Recorder | None = None
+        self.flight: flight.Flight | None = None  # records the current run
         self.outcome = ""  # why the last run ended
         self.notice, self.notice_until = "", 0.0
         self._build()
@@ -140,6 +144,8 @@ class App:
             self.tabs[other].set(other, ui.PURPLE if other == name else ui.CARD)
             frame.pack_forget()
         self.screens[name].pack(fill="both", expand=True)
+        if name == "Sessions":
+            self._list_sessions()
 
     def show_spells(self) -> None:
         self.show("Spells")
@@ -321,6 +327,54 @@ class App:
         self.loot_button = ui.Button(page, "Save loot rules", self.save_loot, ui.LINE, 11, 42)
         self.loot_button.pack(anchor="w", pady=(ui.px(6), ui.px(16)))
 
+    def _build_sessions(self, page) -> None:
+        ui.label(page, "Your sessions", 15, bold=True).pack(fill="x")
+        ui.label(page, "PriestBot writes down what it sees and does, and notices when something goes wrong. If you see "
+                       "a problem yourself, press Shift+F7 in WoW to mark the moment.",
+                 10, ui.MUTED, wrap=560).pack(fill="x", pady=(0, ui.px(10)))
+        box = ui.card(page)
+        self._switch_row(box, "Record my sessions", "With pictures of the WoW window when something goes wrong. They can "
+                         "show chat and other players. Everything stays on this PC, and the oldest sessions are deleted "
+                         "above 500 MB. Applies from the next start.",
+                         self.cfg.record, lambda on: self._save(record=on))
+        ui.Button(box, "Open the folder", self.open_recordings).pack(anchor="w", pady=(ui.px(6), 0))
+        self.session_list = tk.Frame(page, bg=ui.BG)
+        self.session_list.pack(fill="x")
+
+    def _list_sessions(self) -> None:
+        for child in self.session_list.winfo_children():
+            child.destroy()
+        found = flight.summaries(RECORDINGS, SHOWN_SESSIONS + 5)
+        if not found:
+            ui.label(self.session_list, "No sessions yet. Play for a while, then look here.", 10,
+                     ui.MUTED).pack(fill="x", pady=ui.px(10))
+        for i, session in enumerate(found[:SHOWN_SESSIONS]):
+            box = ui.card(self.session_list)
+            day, at = session["started"].split("T")
+            mode = "" if session["live"] else ", practice"
+            ui.label(box, f"{day}  {at[:5]}{mode}   (version {session['version']})", 10, bold=True).pack(fill="x")
+            earlier = [s for s in found[i + 1:] if s["live"] == session["live"]]
+            ui.label(box, describe(session, earlier), 10, wrap=540).pack(fill="x")
+            for problem in session["problems"][:5]:
+                ui.label(box, f"{problem['clock'][:5]}  {problem['text']}", 9, ui.AMBER, wrap=540).pack(fill="x")
+            more = len(session["problems"]) - 5
+            if more > 0:
+                ui.label(box, f"and {more} more", 9, ui.MUTED).pack(fill="x")
+
+    def open_recordings(self) -> None:
+        if WINDOWS and RECORDINGS.is_dir():
+            os.startfile(str(RECORDINGS))
+        else:
+            messagebox.showinfo("Recordings", f"Your sessions will be here:\n{RECORDINGS}", parent=self.root)
+
+    def mark(self) -> None:
+        """Remember this moment in the recording."""
+        if self.flight and self.running:
+            self.flight.mark()
+            self._notify("Moment saved.")
+        else:
+            self._notify("Nothing is being recorded right now.")
+
     def _build_settings(self, page) -> None:
         ui.label(page, "Settings", 15, bold=True).pack(fill="x")
         ui.label(page, "Changes are saved and used right away.", 10, ui.MUTED).pack(fill="x", pady=(0, ui.px(10)))
@@ -396,7 +450,7 @@ class App:
                 "Choose Practice to watch what it would do, or Play for me to let it fight.",
                 "Press Start, or F8 inside the game. Press F9 to stop at any time.",
                 "In the game, F7 shows a small overlay with all controls, F6 records a route and Shift+F6 "
-                "switches patrol on or off."), 1):
+                "switches patrol on or off. Shift+F7 marks a moment when something went wrong."), 1):
             ui.label(box, f"{i}.  {text}", 10, wrap=540).pack(fill="x", pady=ui.px(2))
         for title, detail, button, command in (
                 ("Update PriestBot", "Choose the new PriestBot ZIP. Do not unpack it. Your settings are kept.",
@@ -707,7 +761,7 @@ class App:
             self.toggle_overlay()
         else:
             self._show_overlay(True)  # so that the answer can be seen in the game
-            {"record": self.toggle_recording, "patrol": self.toggle_patrol}[name]()
+            {"record": self.toggle_recording, "patrol": self.toggle_patrol, "mark": self.mark}[name]()
 
     def _in_front(self) -> bool:
         if not WINDOWS or self.root.focus_get() is not None:
@@ -842,13 +896,23 @@ class App:
             focused, send = self._keyboard(stop)
             with mss() as sct:
                 motor = None
+                if self.cfg.record:
+                    self.flight = flight.Flight(RECORDINGS, self.cfg, live, emit,
+                                                flight.windows_grab(self.cfg.allowed_processes),
+                                                moves=self.cfg.input_mode == "foreground")
                 if self.cfg.input_mode == "foreground":
                     from .motor import Motor
                     motor = Motor(self.cfg.allowed_processes, stop.is_set, sct)
-                Bot(self.cfg, ScreenReader(sct).read, send, focused, emit, live, stop, found=found, motor=motor).run()
+                Bot(self.cfg, ScreenReader(sct).read, send, focused, emit, live, stop, found=found, motor=motor,
+                    flight=self.flight).run()
         except Exception as exc:  # report it in the window instead of dying silently
             emit("log", f"Error: {exc!r}")
             emit("status", f"Stopped: {exc}")
+        recorded, self.flight = self.flight, None
+        if recorded:
+            summary = recorded.close()
+            if summary:
+                emit("log", flight.closing_line(summary, RECORDINGS))
         emit("done", None)
 
     def _keyboard(self, stop: threading.Event):
@@ -937,6 +1001,8 @@ class App:
                     setup = value
                 elif kind == "hotkey":
                     self._hotkey(value)
+                elif kind == "problem":
+                    self.log(f"Noticed: {value[1]}")
                 elif kind == "died":
                     self._died()
                 elif kind == "discord":
@@ -973,6 +1039,8 @@ class App:
         self.worker = None
         self.outcome = self.outcome or "Stopped"
         self.log("Stopped")
+        if self.screen == "Sessions":
+            self._list_sessions()
         self._refresh()
         if WINDOWS:
             import winsound

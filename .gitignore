@@ -11,6 +11,7 @@ last_update_status.json
 update.log
 *.log
 backups/
+/recordings/
 models/
 model_candidates/
 *.tmp

@@ -1,4 +1,4 @@
-# PriestBot 1.7
+# PriestBot 1.8
 
 Plays a level 40 Shadow Priest in WoW Forever: finds a target, walks into range, runs the rotation,
 loots, rests and repeats. It can patrol a route you recorded.
@@ -23,6 +23,7 @@ loots, rests and repeats. It can patrol a route you recorded.
 | F6 | Starts recording a patrol route, and finishes it |
 | Shift+F6 | Switches patrol on or off, also while PriestBot plays |
 | F7 | Shows or hides the overlay |
+| Shift+F7 | Marks this moment in the recording |
 | F8 | Starts or stops PriestBot |
 | F9 | Always stops at once |
 
@@ -108,6 +109,27 @@ Every decision is written to `priestbot.log` (**Help > Open log file**).
 - **Strip not visible:** `/pb show`, or move it with `/pb topleft`, `topright`, `bottomleft`, `bottomright`.
 - **Strip is a different version:** press **Install addon** on the Help screen, then `/reload`.
 
+## Recorded sessions
+
+PriestBot writes each session to `recordings` in its own folder: what it saw, what it decided and why, and
+a score. When something goes wrong it saves pictures of the WoW window, including the ten seconds before.
+It notices spinning or standing still in a fight, a strip it cannot read, an old addon, bodies left behind, full bags,
+walking against something, the same error again and again, no food or drink, stopping by itself, and death.
+**Shift+F7** marks anything else.
+
+Everything stays on the PC. The oldest sessions are deleted above 500 MB. The Discord link is never recorded.
+Pictures show what is on the screen in the WoW window, so also chat, and a window that lies on top of WoW.
+The **Sessions** screen lists the scores and has a switch to turn recording off.
+
+To see what the current code would have done in a recorded session:
+
+```
+python -m priestbot.replay recordings/2026-12-26_22-05-51
+```
+
+The recording cannot react to new decisions, so this compares moment by moment and does not predict how a
+fight would have ended.
+
 ## Development
 
 ```
@@ -127,6 +149,9 @@ python tools/build_release.py
 | `priestbot/looting.py` | Gets to the body and opens it |
 | `priestbot/loot.py` | Writes your loot rules into the addon |
 | `priestbot/overlay.py` | The small window on top of WoW |
+| `priestbot/flight.py`, `priestbot/recording.py` | Record a session, and the file format |
+| `priestbot/problems.py`, `priestbot/scorecard.py` | Notice problems, and score a session |
+| `priestbot/replay.py` | Compares a recorded session with the current code |
 | `priestbot/setup_check.py` | The checklist |
 | `priestbot/app.py`, `priestbot/widgets.py` | The window |
 

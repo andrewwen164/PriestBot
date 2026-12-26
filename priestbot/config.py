@@ -62,6 +62,7 @@ class Config:
     loot_items: list[str] = field(default_factory=list)  # always taken, whatever the quality
     overlay: bool = False  # the small window on top of WoW
     overlay_at: list[int] = field(default_factory=list)  # [x, y] on the screen
+    record: bool = True    # write each session to the recordings folder, on this PC only
     discord_alerts: bool = False
     discord_webhook: str = ""  # a password: never log it
 

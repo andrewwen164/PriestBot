@@ -53,12 +53,21 @@ class Bot:
                  focused: Callable[[], bool], emit: Callable[[str, object], None],
                  live: bool, stop: threading.Event | None = None,
                  clock: Callable[[], float] = time.monotonic,
-                 found: dict[str, str | None] | None = None, motor=None):
-        self.read, self.send, self.focused, self.emit = read, send, focused, emit
+                 found: dict[str, str | None] | None = None, motor=None, flight=None):
+        self.read, self.send, self.focused = read, send, focused
+        self.emit = emit
+        if flight:
+            def noted(kind, value):
+                if kind == "log":
+                    flight.note(value)
+                emit(kind, value)
+            self.emit = noted
+        self.flight = flight  # writes everything down, see flight.py
         self.live, self.clock = live, clock
         self.stop = stop or threading.Event()
         self.motor = motor  # turns and walks; without one the character stays put
-        self.engine = ShadowEngine(cfg, motor and motor.look)
+        look = motor and motor.look
+        self.engine = ShadowEngine(cfg, flight.watch(look) if flight and look else look)
         self.moving_for: str | None = None
         self.walk_key: str | None = None  # held down right now
         self.keys = KeyMap(cfg.keys, found)
@@ -100,9 +109,11 @@ class Bot:
                 self.motor.hold(key, True)
                 self.walk_key = key
 
-    def _pause(self, reason: str) -> bool:
+    def _pause(self, reason: str, blind: bool = False) -> bool:
         self._walk(None)
         self.engine.pause()
+        if self.flight:
+            self.flight.pause(self.clock(), reason, blind)
         self.emit("status", "Paused: " + reason)
         return True
 
@@ -121,7 +132,7 @@ class Bot:
             state = self.read()
         except BridgeNotFound as exc:
             return self._lost(str(exc))
-        now = self.clock()
+        now = round(self.clock(), 3)  # what the recording can hold, so a replay is exact
         if state.heartbeat != self.beat:
             self.beat, self.beat_at = state.heartbeat, now
         elif now - self.beat_at > FROZEN_S:
@@ -140,7 +151,12 @@ class Bot:
                 self.emit("log", "No key found for: " + ", ".join(missing))
             if self.live and "next_target" not in keys:
                 self.emit("log", "Bind a key to Target Nearest Enemy, or the bot cannot pick targets.")
+        killed_at = self.engine.looter.killed_at
+        if self.flight:
+            self.flight.see(now, state, keys)
         decision = self.engine.decide(state, keys, now)
+        if self.flight:
+            self.flight.decided(decision, len(self.engine.looter.bodies), self.engine.looter.killed_at != killed_at)
         if state.loot_blocked and now - self.bags_full_at > 300:
             self.bags_full_at = now
             self.emit("log", "Some loot was left behind. Your bags are probably full. Money and what still fits is taken.")
@@ -174,6 +190,8 @@ class Bot:
             if self.stop.is_set() or not self.focused():
                 return True
             self.engine.pressed(decision.action, state, now)
+            if self.flight:
+                self.flight.pressed(decision.action)
             if decision.seconds and self.motor:
                 self.motor.turn(keys[decision.action], decision.seconds)
             else:
@@ -196,7 +214,7 @@ class Bot:
             self.emit("log", "Stopped: the addon strip did not come back")
             self.emit("status", "Stopped: the addon strip did not come back")
             return False
-        return self._pause(reason)
+        return self._pause(reason, blind=True)
 
 
 class Watcher:
