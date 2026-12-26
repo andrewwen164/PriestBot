@@ -7,18 +7,28 @@ from __future__ import annotations
 import re
 
 ACTION_LABELS = {
-    "shield": "Power Word: Shield",
-    "heal": "Heal / Lesser Heal",
+    "mind_blast": "Mind Blast",
     "pain": "Shadow Word: Pain",
-    "smite": "Smite",
-    "mind_blast": "Mind Blast (opener)",
+    "mind_flay": "Mind Flay",
+    "devouring_plague": "Devouring Plague",
+    "vampiric_embrace": "Vampiric Embrace",
+    "sw_death": "Shadow Word: Death",
+    "shield": "Power Word: Shield",
+    "heal": "Flash Heal (emergency)",
+    "shadowform": "Shadowform",
+    "inner_fire": "Inner Fire",
+    "fortitude": "Power Word: Fortitude",
     "wand": "Shoot (wand)",
-    "melee": "Melee / Start Attack",
-    "drink": "Drink water",
-    "next_target": "Target next enemy",
-    "clear_target": "Clear target",
-    "move_forward": "Walk forward (hold)",
-    "turn_right": "Turn right (hold)",
+    "drink": "Drink",
+    "food": "Food",
+    "next_target": "Target nearest enemy",
+    "turn": "Turn right",
+    "last_target": "Target last target",
+    "interact": "Interact with target",
+    "psychic_scream": "Psychic Scream",
+    "turn_left": "Turn left",
+    "forward": "Walk forward",
+    "jump": "Jump",
 }
 
 RESERVED = {"f6", "f7", "f8", "f9"}
@@ -62,20 +72,28 @@ def normalize_binding(binding: str) -> str:
     return "+".join((*mods, base))
 
 
-def validate_bindings(bindings: dict[str, str]) -> dict[str, str]:
-    """Normalize and validate each binding; reject collisions and reserved shortcuts."""
-    expected = set(ACTION_LABELS)
-    if set(bindings) != expected:
-        raise ValueError("Bindings must include exactly: " + ", ".join(ACTION_LABELS))
-    result: dict[str, str] = {}
-    seen: dict[str, str] = {}
-    for action in ACTION_LABELS:
-        try:
-            key = normalize_binding(bindings[action])
-        except ValueError as exc:
-            raise ValueError(f"Invalid key for {ACTION_LABELS[action]}: {exc}") from exc
-        if key in seen:
-            raise ValueError(f"'{key}' is assigned to both {seen[key]} and {ACTION_LABELS[action]}. Give each action a unique key.")
-        seen[key] = ACTION_LABELS[action]
-        result[action] = key
-    return result
+_WINDOWS_KEYS = {0xBD: "-", 0xBB: "=", 0xDB: "[", 0xDD: "]", 0xBA: ";", 0xDE: "'",
+                 0xBC: ",", 0xBE: ".", 0xBF: "/", 0xDC: "\\"}
+_KEYSYMS = {"minus": "-", "equal": "=", "bracketleft": "[", "bracketright": "]", "semicolon": ";",
+            "apostrophe": "'", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
+            "iso_left_tab": "tab"}
+
+
+def binding_from_event(keysym: str, keycode: int, state: int, windows: bool) -> str | None:
+    """Turn a tkinter key press into a binding, or None for a lone modifier.
+
+    Raises ValueError for keys the bot cannot press.
+    """
+    name = keysym.lower()
+    if name.startswith(("shift", "control", "alt", "caps", "win", "super", "meta")):
+        return None
+    # On Windows the key code ignores Shift, so Shift+1 stays "1" and not "!".
+    if windows and (48 <= keycode <= 57 or 65 <= keycode <= 90):
+        name = chr(keycode).lower()
+    elif windows and keycode in _WINDOWS_KEYS:
+        name = _WINDOWS_KEYS[keycode]
+    else:
+        name = _KEYSYMS.get(name, name)
+    mods = [mod for mod, on in (("ctrl", state & 0x4), ("alt", state & (0x20000 if windows else 0x8)),
+                                ("shift", state & 0x1)) if on]
+    return normalize_binding("+".join([*mods, name]))

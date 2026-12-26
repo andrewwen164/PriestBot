@@ -1,720 +1,855 @@
--- PriestBridge v0.23.0. Client-side, display-only telemetry for a permitted private client.
--- No game-memory access, sockets, arbitrary filesystem access or protected game actions.
--- Modern combat secrets: never compare/calculate/display text from secret health values.
--- Health/mana/target bars use the native StatusBar widget, as in v0.6.
--- The optional top-line status strip is based solely on addon events and may be
--- unsupported/restricted on some clients; disable it with /pb signals off.
+-- PriestBridge v1.7.2: draws game state as a small strip of pixels for PriestBot.
+-- It presses no keys, targets nothing and reads no restricted value: anything the
+-- client marks secret is reported as "unknown". The one thing it does besides
+-- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
+--
+-- The strip holds three marker squares, three native status bars (health, mana,
+-- target health) and five rows of tiles. Each tile carries three bits, one per
+-- colour channel, fully on or fully off. FIELDS below must match
+-- priestbot/protocol.py; tests/test_addon.py checks that they do.
 
-local FRAME_WIDTH, FRAME_HEIGHT = 270, 102
-local ROOT = CreateFrame('Frame', 'PriestBridgeFrame', UIParent)
-ROOT:SetSize(FRAME_WIDTH, FRAME_HEIGHT)
-ROOT:SetPoint('TOPLEFT', UIParent, 'TOPLEFT', 20, -165)
-ROOT:SetFrameStrata('HIGH')
-ROOT:SetClampedToScreen(true)
-ROOT:Show()
+-- PriestBot replaces this block with your loot rules when it installs the addon.
+-- LOOT_RULES_BEGIN
+local LOOT = {enabled = false, signature = 0, money = true, quest = true, walk = false,
+              quality = {}, ids = {}, names = {}, contains = {}, patterns = {}}
+-- LOOT_RULES_END
 
-local function square(x, size, r, g, b)
-    local t = ROOT:CreateTexture(nil, 'OVERLAY')
-    t:SetSize(size, size)
-    t:SetPoint('TOPLEFT', ROOT, 'TOPLEFT', x, 0)
-    t:SetColorTexture(r, g, b, 1)
-    return t
+local PROTOCOL = 1 -- 1 to 7
+local GCD_SECONDS = 1.5
+local TILES_PER_ROW, TILE_COUNT, TILE, STEP = 14, 70, 8, 10
+
+-- Index in this list = the action number sent to PriestBot (starting at 0).
+local ACTIONS = {
+    'mind_blast', 'pain', 'mind_flay', 'devouring_plague', 'vampiric_embrace',
+    'sw_death', 'shield', 'heal', 'shadowform', 'inner_fire', 'fortitude',
+    'psychic_scream',
+    'wand', 'drink', 'food', 'next_target', 'turn', 'last_target', 'interact',
+    'turn_left', 'forward', 'jump',
+}
+local COOLDOWN_ACTIONS = 12 -- the first 12 are spells with a "ready" bit
+local ACTION_INDEX = {}
+for i, name in ipairs(ACTIONS) do ACTION_INDEX[name] = i end
+
+-- Any rank works for name lookups. Names from the client keep this working in
+-- every language; the English names are the fallback.
+local SPELLS = {
+    mind_blast = {8092, 'Mind Blast'}, pain = {589, 'Shadow Word: Pain'},
+    mind_flay = {15407, 'Mind Flay'}, devouring_plague = {2944, 'Devouring Plague'},
+    vampiric_embrace = {15286, 'Vampiric Embrace'}, sw_death = {32379, 'Shadow Word: Death'},
+    shield = {17, 'Power Word: Shield'}, heal = {2061, 'Flash Heal'},
+    shadowform = {15473, 'Shadowform'}, inner_fire = {588, 'Inner Fire'},
+    fortitude = {1243, 'Power Word: Fortitude'}, psychic_scream = {8122, 'Psychic Scream'},
+    wand = {5019, 'Shoot'},
+}
+-- Only used if the client will not say whether a spell is on cooldown.
+local BASE_COOLDOWN = {
+    mind_blast = 8, devouring_plague = 24, vampiric_embrace = 30, sw_death = 18, shield = 4,
+    psychic_scream = 30,
+}
+local ERROR = {none = 0, range = 1, los = 2, facing = 3, failed = 4, resist = 5, mana = 6}
+
+-- {name, bits}, least significant bit first.
+local FIELDS = {
+    {'version', 3}, {'heartbeat', 4},
+    {'gcd', 1}, {'casting', 1}, {'channeling', 1}, {'wanding', 1},
+    {'combat', 1}, {'typing', 1}, {'moving', 1}, {'player_dead', 1},
+    {'target_exists', 2}, {'target_dead', 2}, {'target_attackable', 2},
+    {'shadowform', 2}, {'shield', 2}, {'inner_fire', 2}, {'fortitude', 2},
+    {'drinking', 1}, {'eating', 1},
+    {'ready', COOLDOWN_ACTIONS},
+    {'success_id', 5}, {'success_seq', 4},
+    {'error_id', 3}, {'error_seq', 4},
+    {'target_seq', 4},
+    {'loot_open', 1}, {'loot_blocked', 1}, {'loot_seq', 4}, {'loot_rules', 12},
+    {'in_range', 2}, {'target_on_me', 2}, {'attackers', 3}, {'near', 3}, {'nameplates', 2},
+    {'well_fed', 2}, {'target_loot', 2},
+    {'pos_ok', 1}, {'pos_x', 19}, {'pos_y', 19}, {'map_id', 12}, {'facing', 10},
+    {'key_index', 5}, {'key_mods', 3}, {'key_code', 6},
+    {'checksum', 8},
+}
+-- Position in this list = key_code. 0 means "no key found".
+local KEYS = {
+    '1','2','3','4','5','6','7','8','9','0',
+    'A','B','C','D','E','F','G','H','I','J','K','L','M',
+    'N','O','P','Q','R','S','T','U','V','W','X','Y','Z',
+    'F1','F2','F3','F4','F5','F10','F11','F12',
+    '-','=','[',']',';',"'",',','.','/','\\',
+    'TAB','SPACE','LEFT','RIGHT','UP','DOWN',
+}
+local KEY_CODE = {}
+for i, key in ipairs(KEYS) do KEY_CODE[key] = i end
+
+---------------------------------------------------------------------------
+-- Safe reads
+---------------------------------------------------------------------------
+local function secret(v)
+    if issecretvalue and issecretvalue(v) then return true end
+    if canaccessvalue and not canaccessvalue(v) then return true end
+    return false
 end
-square(0, 12, 1, 0, 1)
-square(16, 12, 0, 1, 1)
-square(32, 12, 1, 1, 0)
-
-local function makeBar(y, r, g, b)
-    local bar = CreateFrame('StatusBar', nil, ROOT)
-    bar:SetSize(160, 12)
-    bar:SetPoint('TOPLEFT', ROOT, 'TOPLEFT', 0, -y)
-    bar:SetStatusBarTexture('Interface\\Buttons\\WHITE8X8')
-    bar:SetStatusBarColor(r, g, b, 1)
-    bar:SetMinMaxValues(0, 1)
-    bar:SetValue(0)
-    local bg = bar:CreateTexture(nil, 'BACKGROUND')
-    bg:SetAllPoints(bar)
-    bg:SetColorTexture(0.10, 0.10, 0.10, 1)
-    return bar
+-- Calls fn and returns (true, value), or (false) if it failed or is secret.
+local function read(fn, ...)
+    if type(fn) ~= 'function' then return false end
+    local ok, value = pcall(fn, ...)
+    if not ok or secret(value) then return false end
+    return true, value
+end
+local UNKNOWN, NO, YES = 0, 1, 2
+local function tri(fn, ...)
+    local ok, value = read(fn, ...)
+    if not ok then return UNKNOWN end
+    return value and YES or NO
 end
 
-local hp = makeBar(20, 0, 1, 0)
-local mana = makeBar(40, 0, 0.38, 1)
-local enemy = makeBar(60, 1, 0, 0)
-local errors = 0
-local function paint(bar, unit, isMana)
-    local ok = pcall(function()
-        if not UnitExists(unit) then
-            bar:SetMinMaxValues(0, 1)
-            bar:SetValue(0)
-            return
+local function spellName(id)
+    local ok, name
+    if C_Spell and C_Spell.GetSpellName then ok, name = read(C_Spell.GetSpellName, id)
+    elseif GetSpellInfo then ok, name = read(GetSpellInfo, id) end
+    if ok and type(name) == 'string' then return name end
+    return nil
+end
+local nameToAction = {}
+local function loadNames()
+    for action, spell in pairs(SPELLS) do
+        nameToAction[spell[2]] = action
+        local localized = spellName(spell[1])
+        if localized then nameToAction[localized] = action end
+    end
+    -- Any direct heal can fill the emergency-heal slot; Flash Heal is preferred.
+    nameToAction['Heal'] = 'heal'
+    nameToAction['Greater Heal'] = 'heal'
+    nameToAction['Lesser Heal'] = 'heal'
+end
+local function actionForSpell(id)
+    if secret(id) or type(id) ~= 'number' then return nil end
+    for action, spell in pairs(SPELLS) do
+        if spell[1] == id then return action end
+    end
+    local name = spellName(id)
+    return name and nameToAction[name]
+end
+
+---------------------------------------------------------------------------
+-- Keys: find which key casts each spell by looking at the action bars
+---------------------------------------------------------------------------
+local BARS = {
+    {'ACTIONBUTTON', 'ActionButton', 0},
+    {'MULTIACTIONBAR1BUTTON', 'MultiBarBottomLeftButton', 60},
+    {'MULTIACTIONBAR2BUTTON', 'MultiBarBottomRightButton', 48},
+    {'MULTIACTIONBAR3BUTTON', 'MultiBarRightButton', 24},
+    {'MULTIACTIONBAR4BUTTON', 'MultiBarLeftButton', 36},
+    {'MULTIACTIONBAR5BUTTON', 'MultiBar5Button', 144},
+    {'MULTIACTIONBAR6BUTTON', 'MultiBar6Button', 156},
+    {'MULTIACTIONBAR7BUTTON', 'MultiBar7Button', 168},
+}
+local foundKeys, foundSpells, keysDirty = {}, {}, true -- foundSpells: the rank on the bar
+
+local function parseKey(binding)
+    if type(binding) ~= 'string' then return nil end
+    local mods, rest = 0, binding
+    for prefix, bit in pairs({SHIFT = 1, CTRL = 2, ALT = 4}) do
+        local n
+        rest, n = string.gsub(rest, prefix .. '%-', '', 1)
+        if n > 0 then mods = mods + bit end
+    end
+    local code = KEY_CODE[rest]
+    if not code then return nil end
+    return {mods = mods, code = code, text = binding}
+end
+local function keyFor(command)
+    if type(GetBindingKey) ~= 'function' then return nil end
+    local ok, first, second = pcall(GetBindingKey, command)
+    if not ok or secret(first) or secret(second) then return nil end
+    return parseKey(first) or parseKey(second)
+end
+local function itemAction(item)
+    if type(GetItemSpell) ~= 'function' and not (C_Item and C_Item.GetItemSpell) then return nil end
+    local ok, name = read((C_Item and C_Item.GetItemSpell) or GetItemSpell, item)
+    if not ok then return nil end
+    if name == 'Drink' or name == 'Refreshment' then return 'drink' end
+    if name == 'Food' then return 'food' end
+    return nil
+end
+local function actionForSlot(slot)
+    if type(GetActionInfo) ~= 'function' then return nil end
+    local ok, kind, id = pcall(GetActionInfo, slot)
+    if not ok or secret(kind) or secret(id) or not id then return nil end
+    if kind == 'spell' then return actionForSpell(id), id end
+    if kind == 'item' then return itemAction(id) end
+    if kind == 'macro' then
+        -- A macro slot reports the macro number, or on newer clients the spell.
+        local got, spell = read(GetMacroSpell, id)
+        if got and type(spell) == 'number' then
+            local action = actionForSpell(spell)
+            if action then return action, spell end
         end
-        if isMana then
-            bar:SetMinMaxValues(0, UnitPowerMax(unit, 0))
-            bar:SetValue(UnitPower(unit, 0))
+        local gotItem, _, link = pcall(GetMacroItem or function() end, id)
+        if gotItem and link and not secret(link) then return itemAction(link) end
+        return actionForSpell(id), id
+    end
+    return nil
+end
+local function slotFor(bar, n)
+    -- The button knows its real slot, including paging and Shadowform's own bar.
+    local button = _G[bar[2] .. n]
+    if type(button) == 'table' then
+        local ok, slot = pcall(function() return button.action end)
+        if ok and type(slot) == 'number' and not secret(slot) and slot > 0 then return slot end
+    end
+    if bar[3] == 0 then
+        local ok, page = read(GetActionBarPage)
+        local got, bonus = read(GetBonusBarOffset)
+        page = ok and page or 1
+        if page == 1 and got and type(bonus) == 'number' and bonus > 0 then page = 6 + bonus end
+        return (page - 1) * 12 + n
+    end
+    return bar[3] + n
+end
+local function scanKeys()
+    local keys, spells, isFlashHeal = {}, {}, false
+    for _, bar in ipairs(BARS) do
+        for n = 1, 12 do
+            local key = keyFor(bar[1] .. n)
+            if key then
+                local action, spell = actionForSlot(slotFor(bar, n))
+                local flash = action == 'heal' and spell and spellName(spell) == spellName(2061)
+                if action and (not keys[action] or (flash and not isFlashHeal)) then
+                    keys[action], spells[action] = key, type(spell) == 'number' and spell or nil
+                    if flash then isFlashHeal = true end
+                end
+            end
+        end
+    end
+    -- Priests have one form, so the first button of the stance bar is Shadowform.
+    keys.shadowform = keys.shadowform or keyFor('SHAPESHIFTBUTTON1')
+    keys.next_target = keyFor('TARGETNEARESTENEMY')
+    keys.turn = keyFor('TURNRIGHT')
+    keys.last_target = keyFor('TARGETLASTTARGET')
+    keys.interact = keyFor('INTERACTTARGET')
+    keys.turn_left = keyFor('TURNLEFT')
+    keys.forward = keyFor('MOVEFORWARD')
+    keys.jump = keyFor('JUMP')
+    foundKeys, foundSpells, keysDirty = keys, spells, false
+end
+
+---------------------------------------------------------------------------
+-- Casts, cooldowns and the global cooldown
+---------------------------------------------------------------------------
+local casting, castStarted = false, 0
+local channeling, channelStarted = false, 0
+local wanding, moving = false, false
+local gcdStarted = -100            -- estimate from our own casts
+local spellDone = {}               -- action -> time of last success
+local lastCastHadBar = false
+local successId, successSeq = 0, 0
+local errorId, errorSeq, errorAt = 0, 0, -100
+local targetSeq = 0
+local painAt, painTarget = -100, -1
+
+-- true / false, or nil if the client does not say.
+local function cooldownActive(id)
+    local fn = C_Spell and C_Spell.GetSpellCooldown
+    if type(fn) == 'function' then
+        local ok, info = pcall(fn, id)
+        if ok and type(info) == 'table' and not secret(info) then
+            -- isActive is documented as never secret, even in combat.
+            local got, active = pcall(function() return info.isActive end)
+            if got and not secret(active) and type(active) == 'boolean' then return active end
+            local got2, start = pcall(function() return info.startTime end)
+            local got3, length = pcall(function() return info.duration end)
+            if got2 and got3 and not secret(start) and not secret(length)
+               and type(start) == 'number' and type(length) == 'number' then
+                return length > 0 and start + length > GetTime()
+            end
+        end
+        return nil
+    end
+    if type(GetSpellCooldown) == 'function' then
+        local ok, start, length = pcall(GetSpellCooldown, id)
+        if ok and not secret(start) and not secret(length)
+           and type(start) == 'number' and type(length) == 'number' then
+            return length > 0 and start + length > GetTime()
+        end
+    end
+    return nil
+end
+local function gcdActive()
+    local since = GetTime() - gcdStarted
+    local active = cooldownActive(61304) -- the client's global cooldown "spell"
+    if active == nil then return since < GCD_SECONDS end
+    -- The client publishes the cooldown a moment after the cast event.
+    return active or since < 0.2
+end
+local function isReady(action)
+    local since = GetTime() - (spellDone[action] or -100)
+    if since < 0.3 then return false end -- cooldown not published yet
+    local active = cooldownActive(foundSpells[action] or SPELLS[action][1])
+    if active == nil then return since >= (BASE_COOLDOWN[action] or 0) end
+    return not active
+end
+
+local function report(kind)
+    -- A specific reason and the generic "failed" often arrive together.
+    if kind == 'failed' and errorId ~= 0 and errorId ~= ERROR.failed
+       and GetTime() - errorAt < 0.5 then return end
+    errorId, errorAt = ERROR[kind], GetTime()
+    errorSeq = (errorSeq + 1) % 16
+end
+local function classify(message)
+    if secret(message) or type(message) ~= 'string' then return nil end
+    if message == ERR_OUT_OF_RANGE or message == ERR_SPELL_OUT_OF_RANGE
+       or message == SPELL_FAILED_OUT_OF_RANGE then return 'range' end
+    if message == SPELL_FAILED_LINE_OF_SIGHT then return 'los' end
+    if message == SPELL_FAILED_UNIT_NOT_INFRONT or message == ERR_BADATTACKFACING then return 'facing' end
+    if message == ERR_OUT_OF_MANA then return 'mana' end
+    local low = string.lower(message)
+    local function has(text) return string.find(low, text, 1, true) end
+    if has('out of range') or has('too far away') then return 'range' end
+    if has('line of sight') then return 'los' end
+    if has('in front of you') or has('facing the wrong way') then return 'facing' end
+    if has('not enough mana') then return 'mana' end
+    return nil
+end
+local function succeeded(id)
+    local action = actionForSpell(id)
+    if action == 'wand' then return end -- every wand shot reports a success
+    local known = not secret(id) and type(id) == 'number'
+    if known and not action then return end -- some other spell or an item
+    -- 31 = a cast succeeded but the client hides which one.
+    successId = action and ACTION_INDEX[action] or 31
+    successSeq = (successSeq + 1) % 16
+    if action then spellDone[action] = GetTime() end
+    if action == 'pain' then painAt, painTarget = GetTime(), targetSeq end
+end
+
+local handlers = {}
+function handlers.UNIT_SPELLCAST_START()
+    casting, castStarted, lastCastHadBar = true, GetTime(), true
+    gcdStarted = GetTime() -- the global cooldown runs from the START of a cast
+end
+function handlers.UNIT_SPELLCAST_DELAYED() castStarted = GetTime() end
+function handlers.UNIT_SPELLCAST_STOP() casting = false end
+handlers.UNIT_SPELLCAST_INTERRUPTED = function()
+    casting, lastCastHadBar = false, false
+    report('failed')
+end
+-- FAILED also fires for a key pressed during another cast, so it must not
+-- clear the casting flag: STOP always follows when a real cast ends.
+function handlers.UNIT_SPELLCAST_FAILED()
+    if not casting then lastCastHadBar = false end
+    report('failed')
+end
+function handlers.UNIT_SPELLCAST_CHANNEL_START()
+    channeling, channelStarted = true, GetTime()
+    gcdStarted = GetTime()
+end
+function handlers.UNIT_SPELLCAST_CHANNEL_UPDATE() channelStarted = GetTime() end
+function handlers.UNIT_SPELLCAST_CHANNEL_STOP() channeling = false end
+function handlers.UNIT_SPELLCAST_SUCCEEDED(_, _, id)
+    -- A channel reports success as it begins, so leave `channeling` alone.
+    if not lastCastHadBar and not channeling and actionForSpell(id) ~= 'wand' then
+        gcdStarted = GetTime() -- instant spell
+    end
+    lastCastHadBar = false
+    succeeded(id)
+end
+local playerOnly = {}
+for name in pairs(handlers) do playerOnly[name] = true end
+function handlers.START_AUTOREPEAT_SPELL() wanding = true end
+function handlers.STOP_AUTOREPEAT_SPELL() wanding = false end
+function handlers.PLAYER_STARTED_MOVING() moving = true end
+function handlers.PLAYER_STOPPED_MOVING() moving = false end
+function handlers.PLAYER_TARGET_CHANGED() targetSeq = (targetSeq + 1) % 16 end
+function handlers.UI_ERROR_MESSAGE(_, message)
+    local kind = classify(message)
+    if kind then report(kind) end
+end
+function handlers.UNIT_COMBAT(unit, what, _, _, school)
+    if unit ~= 'target' or secret(what) or (what ~= 'RESIST' and what ~= 'MISS') then return end
+    if secret(school) or type(school) ~= 'number' or math.floor(school / 32) % 2 ~= 1 then return end
+    if painTarget == targetSeq and GetTime() - painAt < 1 then
+        painAt = -100
+        report('resist')
+    end
+end
+
+---------------------------------------------------------------------------
+-- Looting: when a loot window opens, take what the rules allow and close it
+---------------------------------------------------------------------------
+local lootOpen, lootBlocked, lootSeq = false, false, 0
+local bodyDone -- the selected body has been looted
+do
+    local started, waitingFor, visit = false, nil, 0
+    local noRoom = {} -- slots of this window that do not fit into the bags
+
+    -- true or false, or nil if the client does not say what the item is
+    local function wanted(slot)
+        local ok, _, name, _, currency, quality, locked, quest, _, _, coin = pcall(GetLootSlotInfo, slot)
+        if not ok or secret(name) or secret(locked) then return nil end
+        if name == nil or locked then return false end -- already taken, or not ours
+        if (not secret(coin) and coin) or (not secret(currency) and currency) then return LOOT.money end
+        if not secret(quest) and quest then return LOOT.quest end
+        local low = string.lower(name)
+        if LOOT.names[low] then return true end
+        for _, text in ipairs(LOOT.contains) do
+            if string.find(low, text, 1, true) then return true end
+        end
+        for _, pattern in ipairs(LOOT.patterns) do
+            local valid, found = pcall(string.find, name, pattern)
+            if valid and found then return true end
+        end
+        local got, link = read(GetLootSlotLink, slot)
+        link = got and type(link) == 'string' and link or nil
+        local id = link and tonumber(string.match(link, 'item:(%d+)'))
+        if id and LOOT.ids[id] then return true end
+        if (secret(quality) or type(quality) ~= 'number') and link then
+            local known, _, _, itemQuality = pcall(GetItemInfo, link)
+            quality = known and itemQuality or nil
+        end
+        if secret(quality) or type(quality) ~= 'number' then return nil end
+        if LOOT.quality[quality] then return true end
+        if next(LOOT.ids) and not id then return nil end
+        return false
+    end
+    local takeNext
+    -- Leave this item, but take the rest: money always fits, and other items may stack.
+    local function leaveSlot()
+        noRoom[waitingFor], waitingFor = true, nil
+        lootBlocked = true
+        takeNext()
+    end
+    function takeNext()
+        local ok, count = read(GetNumLootItems)
+        local unreadable = not ok or type(count) ~= 'number'
+        for slot = 1, unreadable and 0 or count do
+            local take = not noRoom[slot] and wanted(slot)
+            if take == nil then unreadable = true end
+            if take then
+                waitingFor = slot
+                local thisVisit = visit
+                pcall(LootSlot, slot)
+                C_Timer.After(2, function()
+                    if visit == thisVisit and waitingFor == slot then leaveSlot() end
+                end)
+                return
+            end
+        end
+        if unreadable then lootBlocked = true end -- say so instead of leaving it silently
+        pcall(CloseLoot)
+    end
+    local function later(delay)
+        local thisVisit = visit
+        C_Timer.After(delay, function()
+            if visit == thisVisit and not waitingFor then takeNext() end
+        end)
+    end
+    local function opened()
+        lootOpen = true
+        if LOOT.enabled and not started then
+            started = true
+            later(.15)
+        end
+    end
+    handlers.LOOT_READY, handlers.LOOT_OPENED = opened, opened
+    local otherErrors = handlers.UI_ERROR_MESSAGE
+    function handlers.UI_ERROR_MESSAGE(id, message)
+        if waitingFor and not secret(message) and message == (ERR_INV_FULL or 'Inventory is full.') then
+            leaveSlot()
         else
-            bar:SetMinMaxValues(0, UnitHealthMax(unit))
-            bar:SetValue(UnitHealth(unit))
+            otherErrors(id, message)
         end
-    end)
-    if not ok then
-        errors = errors + 1
-        bar:SetMinMaxValues(0, 1)
-        bar:SetValue(0)
-        if errors == 1 then
-            print('|cffff7777PriestBridge: a native bar failed to render.|r')
+    end
+    function handlers.LOOT_SLOT_CLEARED(slot)
+        if waitingFor and slot == waitingFor then
+            waitingFor = nil
+            later(.15)
+        end
+    end
+    function handlers.LOOT_BIND_CONFIRM(slot)
+        if LOOT.enabled and slot == waitingFor and type(ConfirmLootSlot) == 'function' then
+            pcall(ConfirmLootSlot, slot)
+        end
+    end
+    function handlers.LOOT_CLOSED()
+        if lootOpen then
+            lootSeq = (lootSeq + 1) % 16
+            bodyDone = targetSeq
+        end
+        lootOpen, started, waitingFor, visit = false, false, nil, visit + 1
+        noRoom = {}
+    end
+    -- WoW's own Auto Loot would take everything before the rules apply.
+    function handlers.CVAR_UPDATE()
+        if not LOOT.enabled then return end
+        local ok, value = read((C_CVar and C_CVar.GetCVar) or GetCVar, 'autoLootDefault')
+        if not ok or value ~= '0' then
+            pcall((C_CVar and C_CVar.SetCVar) or SetCVar, 'autoLootDefault', '0')
+        end
+    end
+    function handlers.BAG_UPDATE_DELAYED() lootBlocked = false end
+end
+
+-- With click-to-move on, "Interact With Target" walks to a body and loots it. It is
+-- on only while a dead enemy that you have not looted is selected, then your own
+-- setting comes back.
+local walkToBody
+-- WoW's Interact Key opens the nearest body without selecting it. It is on for
+-- two minutes after each fight, for bodies that were left behind when another enemy came.
+local openNearest
+local function setCVar(name, value) return pcall((C_CVar and C_CVar.SetCVar) or SetCVar, name, value) end
+local function getCVar(name) return read((C_CVar and C_CVar.GetCVar) or GetCVar, name) end
+do
+    local before, fightEnded = {}, nil
+    local wantedValues = {SoftTargetInteract = '3', SoftTargetInteractArc = '2'} -- always, all around
+    function openNearest(inFight, possible)
+        if inFight then fightEnded = GetTime() return end -- settings may be locked in a fight
+        local on = possible and LOOT.enabled and LOOT.walk and fightEnded and GetTime() - fightEnded < 120
+        for name, value in pairs(wantedValues) do
+            if on and before[name] == nil then
+                local ok, old = getCVar(name)
+                if ok and old and setCVar(name, value) then before[name] = old end
+            elseif not on and before[name] ~= nil then
+                if setCVar(name, before[name]) then before[name] = nil end
+            end
         end
     end
 end
-local function refresh()
-    paint(hp, 'player', false)
-    paint(mana, 'player', true)
-    paint(enemy, 'target', false)
+do
+    local before
+    local function set(value) return setCVar('autoInteract', value) end
+    function walkToBody(wanted)
+        if not wanted or bodyDone ~= targetSeq then bodyDone = nil end
+        wanted = wanted and not bodyDone and LOOT.enabled and LOOT.walk
+        if wanted and before == nil then
+            local ok, value = getCVar('autoInteract')
+            if ok and set('1') then before = value or '0' end
+        elseif not wanted and before ~= nil then
+            if set(before) then before = nil end
+        end
+    end
+    function handlers.PLAYER_LOGOUT()
+        walkToBody(false)
+        openNearest(false, false)
+    end
 end
 
--- Protocol v0.7, y=0, all squares display-only, event-driven.
--- x48 = teal protocol marker. If missing, Python treats new signals as unavailable.
--- x60 = casting green/idle gray; x76 = range orange/LoS purple/facing blue/failed red/none gray.
--- x96,108,120,132 = event sequence counter bits (0..15); white = 1, gray = 0.
--- This counter prevents Python from re-applying stale errors on every screenshot.
-local marker = square(48, 8, 0, 0.8, 0.4)
-local castingPixel = square(60, 10, .3, .3, .3)
-local errorPixel = square(76, 10, .3, .3, .3)
-local bits = {}
-for i=1,4 do bits[i] = square(96 + (i-1)*12, 8, .25, .25, .25) end
+local function markKeysDirty() keysDirty = true end
+for _, name in ipairs({'UPDATE_BINDINGS', 'ACTIONBAR_SLOT_CHANGED', 'ACTIONBAR_PAGE_CHANGED',
+    'UPDATE_BONUS_ACTIONBAR', 'UPDATE_SHAPESHIFT_FORM', 'UPDATE_MACROS', 'SPELLS_CHANGED'}) do
+    handlers[name] = markKeysDirty
+end
+function handlers.PLAYER_ENTERING_WORLD()
+    casting, channeling, moving = false, false, false
+    loadNames()
+    keysDirty = true
+    handlers.CVAR_UPDATE()
+end
 
--- v0.8 additional row (y=84) is APPENDED; all v0.7 bar coordinates remain.
--- x0 teal version marker; x16 shield aura; x32 target SW:P aura.
--- Aura colors: green = API-verified present, red = API-verified missing,
--- amber = successful-cast timer estimate, gray = unknown/unreadable.
--- x48 last confirmed cast: shield green, Pain magenta, Smite white, Mind Blast orange,
--- heal cyan, none gray. x64..100 = success counter bits.
--- x112..148 = target-generation counter bits. All bits are 4-bit modulo 16.
-local function squareOnRow(x, y, size, r, g, b)
-    local t = ROOT:CreateTexture(nil, 'OVERLAY')
+---------------------------------------------------------------------------
+-- Buffs
+---------------------------------------------------------------------------
+local function inCombat()
+    local ok, value = read(InCombatLockdown)
+    return ok and value and true or false
+end
+-- "No" is only trustworthy out of combat, when auras are not restricted.
+local function hasBuff(name, filter)
+    if not name or not AuraUtil or not AuraUtil.FindAuraByName then return UNKNOWN end
+    local ok, found = read(AuraUtil.FindAuraByName, name, 'player', filter or 'HELPFUL')
+    if not ok then return UNKNOWN end
+    if found ~= nil then return YES end
+    if inCombat() then return UNKNOWN end
+    if C_Secrets and C_Secrets.ShouldAurasBeSecret then
+        local got, restricted = read(C_Secrets.ShouldAurasBeSecret)
+        if not got or restricted then return UNKNOWN end
+    end
+    return NO
+end
+local function buffFor(action) return hasBuff(spellName(SPELLS[action][1]) or SPELLS[action][2]) end
+-- Yes while a new shield is not needed or not possible, because Weakened Soul is still there.
+local function shieldState()
+    local weakened = hasBuff(spellName(6788) or 'Weakened Soul', 'HARMFUL')
+    return weakened == YES and YES or buffFor('shield')
+end
+local function shadowformState()
+    local ok, form = read(GetShapeshiftForm)
+    if ok and type(form) == 'number' and form > 0 then return YES end
+    return buffFor('shadowform')
+end
+
+---------------------------------------------------------------------------
+-- Surroundings: range, attackers and where you stand
+---------------------------------------------------------------------------
+-- In range of the spells that open a fight.
+local function inRange()
+    local action = foundSpells.mind_blast and 'mind_blast' or 'pain'
+    local name = spellName(foundSpells[action] or SPELLS[action][1]) or SPELLS[action][2]
+    local ok, value = read(C_Spell and C_Spell.IsSpellInRange, name, 'target')
+    if not ok or value == nil then return UNKNOWN end
+    return (value == true or value == 1) and YES or NO
+end
+local function targetOnMe()
+    local ok, threat = read(UnitThreatSituation, 'player', 'target')
+    if ok and type(threat) == 'number' and threat >= 2 then return YES end
+    return tri(UnitIsUnit, 'targettarget', 'player')
+end
+-- How many enemies with a nameplate attack you, and how many of them stand
+-- within about 8 yards. 7 means the client would not say.
+local function countAttackers()
+    local attackers, near = 0, 0
+    for i = 1, 40 do
+        local unit = 'nameplate' .. i
+        if tri(UnitExists, unit) == YES and tri(UnitCanAttack, 'player', unit) == YES
+           and tri(UnitIsDeadOrGhost, unit) == NO then
+            local ok, threat = read(UnitThreatSituation, 'player', unit)
+            if not ok then return 7, 7 end
+            if type(threat) == 'number' and threat >= 2 then
+                attackers = attackers + 1
+                local got, close = read(CheckInteractDistance, unit, 2)
+                if not got then near = 7 elseif close and near < 6 then near = near + 1 end
+            end
+        end
+    end
+    return math.min(attackers, 6), near
+end
+local function position()
+    if type(UnitPosition) ~= 'function' then return nil end
+    local ok, x, y, _, map = pcall(UnitPosition, 'player')
+    local got, facing = read(GetPlayerFacing)
+    if not ok or not got or secret(x) or secret(y) or secret(map) or type(x) ~= 'number'
+       or type(y) ~= 'number' or type(map) ~= 'number' or type(facing) ~= 'number' then return nil end
+    local px, py = math.floor(x * 10 + 262144.5), math.floor(y * 10 + 262144.5)
+    if px < 0 or py < 0 or px >= 524288 or py >= 524288 then return nil end
+    return px, py, map % 4096, math.floor(facing / (2 * math.pi) * 1024 + .5) % 1024
+end
+
+---------------------------------------------------------------------------
+-- A marker on the target's nameplate, so PriestBot sees where to walk
+---------------------------------------------------------------------------
+do
+    local shown -- the marker itself: WoW hands a nameplate's frame on to other enemies
+    local function markerOf(plate)
+        local owner = plate.UnitFrame or plate
+        if owner.PriestBridgeMarker then return owner.PriestBridgeMarker end
+        local marker = {}
+        for i, c in ipairs({{0, .92, .68}, {1, .22, .8}, {1, .79, .14}}) do
+            local t = owner:CreateTexture(nil, 'OVERLAY')
+            t:SetSize(8, 8)
+            t:SetPoint('BOTTOMLEFT', owner, 'TOP', -28 + i * 12, 7)
+            t:SetColorTexture(c[1], c[2], c[3], 1)
+            marker[i] = t
+        end
+        owner.PriestBridgeMarker = marker
+        return marker
+    end
+    local function setShown(marker, on)
+        for _, t in ipairs(marker) do
+            if on then t:Show() else t:Hide() end
+        end
+    end
+    local function refresh()
+        local ok, plate = read(C_NamePlate and C_NamePlate.GetNamePlateForUnit, 'target')
+        if not ok or tri(UnitCanAttack, 'player', 'target') ~= YES then plate = nil end
+        local made, marker = pcall(markerOf, plate)
+        if not made then marker = nil end
+        if marker == shown then return end
+        if shown then pcall(setShown, shown, false) end
+        shown = nil
+        if marker and pcall(setShown, marker, true) then shown = marker end
+    end
+    local bumpTarget = handlers.PLAYER_TARGET_CHANGED
+    function handlers.PLAYER_TARGET_CHANGED() bumpTarget(); refresh() end
+    handlers.NAME_PLATE_UNIT_ADDED, handlers.NAME_PLATE_UNIT_REMOVED = refresh, refresh
+end
+
+---------------------------------------------------------------------------
+-- Drawing
+---------------------------------------------------------------------------
+local ROOT = CreateFrame('Frame', 'PriestBridgeFrame', UIParent)
+ROOT:SetSize(160, 88)
+ROOT:SetFrameStrata('TOOLTIP')
+ROOT:SetFrameLevel(9000) -- above the tooltip of an enemy under the mouse, which opens in this corner
+local CORNERS = {
+    bottomright = {'BOTTOMRIGHT', -12, 12}, bottomleft = {'BOTTOMLEFT', 12, 12},
+    topright = {'TOPRIGHT', -12, -12}, topleft = {'TOPLEFT', 12, -12},
+}
+local function layout()
+    -- Draw one unit per physical pixel so tiles are never blurred by UI scale.
+    pcall(function()
+        ROOT:SetIgnoreParentScale(true)
+        local _, height = GetPhysicalScreenSize()
+        ROOT:SetScale(768 / height)
+    end)
+    local saved = type(PriestBridgeSettings) == 'table' and PriestBridgeSettings.corner
+    local at = CORNERS[saved] or CORNERS.bottomright
+    ROOT:ClearAllPoints()
+    ROOT:SetPoint(at[1], UIParent, at[1], at[2], at[3])
+end
+
+local function square(x, y, size, r, g, b, layer)
+    local t = ROOT:CreateTexture(nil, layer or 'OVERLAY')
     t:SetSize(size, size)
     t:SetPoint('TOPLEFT', ROOT, 'TOPLEFT', x, -y)
     t:SetColorTexture(r, g, b, 1)
     return t
 end
-local marker08 = squareOnRow(0,84,8,0,.7,.7)
-local shieldPixel = squareOnRow(16,84,10,.3,.3,.3)
-local painPixel = squareOnRow(32,84,10,.3,.3,.3)
-local successPixel = squareOnRow(48,84,10,.3,.3,.3)
-local successBits, targetBits = {}, {}
-for i=1,4 do
-    successBits[i] = squareOnRow(64+(i-1)*12,84,8,.25,.25,.25)
-    targetBits[i] = squareOnRow(112+(i-1)*12,84,8,.25,.25,.25)
+local backdrop = ROOT:CreateTexture(nil, 'BACKGROUND')
+backdrop:SetAllPoints(ROOT)
+backdrop:SetColorTexture(0, 0, 0, 1)
+square(0, 0, 12, 1, 0, 1)
+square(16, 0, 12, 0, 1, 1)
+square(32, 0, 12, 1, 1, 0)
+local function bar(y, r, g, b)
+    local s = CreateFrame('StatusBar', nil, ROOT)
+    s:SetSize(160, 6)
+    s:SetPoint('TOPLEFT', ROOT, 'TOPLEFT', 0, -y)
+    s:SetStatusBarTexture('Interface\\Buttons\\WHITE8X8')
+    s:SetStatusBarColor(r, g, b, 1)
+    s:SetMinMaxValues(0, 1)
+    s:SetValue(0)
+    return s
 end
-local successSeq, targetSeq, recentSuccess = 0,0,'none'
-local shieldEstimateUntil, painEstimateUntil = 0,0
-local shieldState, painState = 'unknown','unknown'
-local SHIELD_DURATION, PAIN_DURATION = 30,18 -- configurable estimates, not claimed to be verified
-local function paintBits(bits, number)
-    for i,t in ipairs(bits) do
-        if number % 2^i >= 2^(i-1) then t:SetColorTexture(1,1,1,1)
-        else t:SetColorTexture(.25,.25,.25,1) end
+local hpBar, manaBar, targetBar = bar(14, 0, 1, 0), bar(22, 0, .38, 1), bar(30, 1, 0, 0)
+local tiles = {}
+for i = 0, TILE_COUNT - 1 do
+    tiles[i + 1] = square((i % TILES_PER_ROW) * STEP, 39 + math.floor(i / TILES_PER_ROW) * STEP, TILE, 0, 0, 0)
+end
+
+-- Health may be secret in combat. Native bars accept it without us reading it.
+local function paintBar(b, unit, maximum, current, extra)
+    local ok = pcall(function()
+        b:SetMinMaxValues(0, maximum(unit, extra))
+        b:SetValue(current(unit, extra))
+    end)
+    if not ok then b:SetMinMaxValues(0, 1); b:SetValue(0) end
+end
+
+local heartbeat, keyPage, keyTicks = 0, 0, 0
+local attackers, near, countedAt = 7, 7, -100
+local function collect()
+    local v = {version = PROTOCOL, heartbeat = heartbeat}
+    local function flag(x) return x and 1 or 0 end
+    v.gcd, v.casting, v.channeling = flag(gcdActive()), flag(casting), flag(channeling)
+    v.wanding, v.combat, v.moving = flag(wanding), flag(inCombat()), flag(moving)
+    local ok, focus = read(GetCurrentKeyBoardFocus)
+    v.typing = flag(ok and focus ~= nil)
+    v.player_dead = flag(tri(UnitIsDeadOrGhost, 'player') == YES)
+    v.target_exists = tri(UnitExists, 'target')
+    v.target_dead, v.target_attackable = UNKNOWN, UNKNOWN
+    if v.target_exists == YES then
+        v.target_dead = tri(UnitIsDeadOrGhost, 'target')
+        v.target_attackable = tri(UnitCanAttack, 'player', 'target')
+        -- Never fight players or a mob someone else has already tagged.
+        if tri(UnitIsPlayer, 'target') == YES or tri(UnitIsTapDenied, 'target') == YES then
+            v.target_attackable = NO
+        end
+    end
+    walkToBody(v.target_dead == YES and v.player_dead == 0 and v.combat == 0)
+    openNearest(v.combat == 1, v.player_dead == 0)
+    v.target_loot = UNKNOWN
+    if v.target_dead == YES then
+        local ok, guid = read(UnitGUID, 'target')
+        if ok and guid then v.target_loot = tri(CanLootUnit, guid) end
+    end
+    v.shadowform, v.shield = shadowformState(), shieldState()
+    v.inner_fire, v.fortitude = buffFor('inner_fire'), buffFor('fortitude')
+    v.drinking = flag(hasBuff('Drink') == YES or hasBuff('Refreshment') == YES)
+    v.eating = flag(hasBuff('Food') == YES)
+    v.ready = 0
+    for i = 1, COOLDOWN_ACTIONS do
+        if isReady(ACTIONS[i]) then v.ready = v.ready + 2 ^ (i - 1) end
+    end
+    v.success_id, v.success_seq = successId, successSeq
+    v.error_id, v.error_seq, v.target_seq = errorId, errorSeq, targetSeq
+    v.loot_open, v.loot_blocked = flag(lootOpen), flag(lootBlocked)
+    v.loot_seq, v.loot_rules = lootSeq, LOOT.signature
+    v.in_range, v.target_on_me = UNKNOWN, UNKNOWN
+    if v.target_exists == YES then v.in_range, v.target_on_me = inRange(), targetOnMe() end
+    if GetTime() - countedAt >= .2 then
+        attackers, near = countAttackers()
+        countedAt = GetTime()
+    end
+    v.attackers, v.near = attackers, near
+    local gotPlates, plates = read((C_CVar and C_CVar.GetCVar) or GetCVar, 'nameplateShowEnemies')
+    v.nameplates = gotPlates and plates ~= nil and (plates == '1' and YES or NO) or UNKNOWN
+    v.well_fed = hasBuff('Well Fed')
+    local x, y, map, facing = position()
+    v.pos_ok, v.pos_x, v.pos_y, v.map_id, v.facing = flag(x), x or 0, y or 0, map or 0, facing or 0
+    local key = foundKeys[ACTIONS[keyPage + 1]]
+    v.key_index, v.key_mods, v.key_code = keyPage, key and key.mods or 0, key and key.code or 0
+    return v
+end
+local function draw(v)
+    local bits, sum = {}, 0
+    for _, field in ipairs(FIELDS) do
+        local value = field[1] == 'checksum' and sum % 256 or v[field[1]]
+        for _ = 1, field[2] do
+            local b = value % 2
+            value = (value - b) / 2
+            bits[#bits + 1] = b
+            local i = #bits
+            if field[1] ~= 'checksum' then sum = sum + b * (i * i + 7 * i + 3) end
+        end
+    end
+    for i = 1, TILE_COUNT do
+        tiles[i]:SetColorTexture(bits[3 * i - 2] or 0, bits[3 * i - 1] or 0, bits[3 * i] or 0, 1)
     end
 end
-local function paintAura(t,state)
-    if state=='present' then t:SetColorTexture(0,1,0,1)
-    elseif state=='absent' then t:SetColorTexture(1,0,0,1)
-    elseif state=='estimated' then t:SetColorTexture(1,.7,0,1)
-    else t:SetColorTexture(.3,.3,.3,1) end
-end
-local function redrawAuras()
-    paintAura(shieldPixel,shieldState)
-    paintAura(painPixel,painState)
-    paintBits(successBits,successSeq)
-    paintBits(targetBits,targetSeq)
-    if recentSuccess=='shield' then successPixel:SetColorTexture(0,1,0,1)
-    elseif recentSuccess=='pain' then successPixel:SetColorTexture(1,0,1,1)
-    elseif recentSuccess=='smite' then successPixel:SetColorTexture(1,1,1,1)
-    elseif recentSuccess=='mind_blast' then successPixel:SetColorTexture(1,.5,0,1)
-    elseif recentSuccess=='heal' then successPixel:SetColorTexture(0,1,1,1)
-    else successPixel:SetColorTexture(.3,.3,.3,1) end
-end
--- Game APIs are permitted where available. In Forever combat, aura records
--- can be SECRET; do not access, compare or stringify a secret result.
--- In restricted combat APIs, AuraUtil.FindAuraByName can return nil for an
--- ACTIVE aura. A nil lookup is therefore UNKNOWN, never proof of absence.
--- Successful-cast event timers provide an estimate; unknown must not erase it.
--- Only a readable, non-secret matched aura may be marked present.
-local function findAuraSafely(unit, spellName, filter)
-    if not AuraUtil or not AuraUtil.FindAuraByName then return 'unknown' end
-    local ok, result = pcall(function()
-        local name = AuraUtil.FindAuraByName(spellName,unit,filter)
-        if issecretvalue and issecretvalue(name) then return 'unknown' end
-        if canaccessvalue and not canaccessvalue(name) then return 'unknown' end
-        if name == nil then return 'unknown' end
-        return 'present'
-    end)
-    if not ok then return 'unknown' end
-    return result
-end
-local function evaluateAuras()
+
+local sinceDraw = 0
+local function update(_, dt)
+    sinceDraw = sinceDraw + dt
+    if sinceDraw < 0.03 then return end
+    sinceDraw = 0
     local now = GetTime()
-    local shield = findAuraSafely('player','Power Word: Shield','HELPFUL')
-    local pain = 'unknown'
-    local hasTargetOk, hasTarget = pcall(UnitExists,'target')
-    if hasTargetOk and hasTarget then
-        pain = findAuraSafely('target','Shadow Word: Pain','HARMFUL')
-    end
-    if shield=='unknown' and now < shieldEstimateUntil then shield='estimated' end
-    if pain=='unknown' and now < painEstimateUntil then pain='estimated' end
-    shieldState, painState = shield,pain
-    redrawAuras()
-end
-local function spellName(spellId)
-    if type(spellId)~='number' then return nil end
-    local ok, result = pcall(function()
-        local result
-        if C_Spell and C_Spell.GetSpellName then result = C_Spell.GetSpellName(spellId)
-        elseif GetSpellInfo then result = GetSpellInfo(spellId) end
-        if issecretvalue and issecretvalue(result) then return nil end
-        if canaccessvalue and not canaccessvalue(result) then return nil end
-        return result
-    end)
-    if ok and type(result)=='string' then return result end
-    return nil
-end
-local shieldRanks = {[17]=true,[592]=true,[600]=true,[3747]=true,[6065]=true,[6066]=true,[10898]=true,[10899]=true,[10900]=true,[10901]=true}
-local painRanks = {[589]=true,[594]=true,[970]=true,[992]=true,[2767]=true,[10892]=true,[10893]=true,[10894]=true}
-local mindBlastRanks = {[8092]=true,[8102]=true,[8103]=true,[8104]=true,[8105]=true,[8106]=true,[10945]=true,[10946]=true,[10947]=true}
-local smiteRanks = {[585]=true,[591]=true,[598]=true,[984]=true,[1004]=true,[6060]=true,[10933]=true,[10934]=true}
-local healRanks = {[2050]=true,[2052]=true,[2053]=true,[2054]=true,[2055]=true,[6063]=true,[6064]=true}
-local function classSuccess(spellId)
-    local name = spellName(spellId)
-    if name == 'Power Word: Shield' then return 'shield' end
-    if name == 'Shadow Word: Pain' then return 'pain' end
-    if name == 'Smite' then return 'smite' end
-    if name == 'Mind Blast' then return 'mind_blast' end
-    if name == 'Heal' or name == 'Lesser Heal' or name == 'Flash Heal'
-       or name == 'Greater Heal' or name == 'Renew' then return 'heal' end
-    -- Known Classic/Forever ranks as a language-independent fallback.
-    if shieldRanks[spellId] then return 'shield' end
-    if painRanks[spellId] then return 'pain' end
-    if smiteRanks[spellId] then return 'smite' end
-    if mindBlastRanks[spellId] then return 'mind_blast' end
-    if healRanks[spellId] then return 'heal' end
-    return nil
-end
-local function recordSuccess(id)
-    local kind = classSuccess(id)
-    if not kind then return end
-    successSeq=(successSeq+1)%16
-    recentSuccess=kind
-    local now=GetTime()
-    if kind=='shield' then shieldEstimateUntil=now+SHIELD_DURATION end
-    if kind=='pain' then painEstimateUntil=now+PAIN_DURATION end
-    evaluateAuras()
-end
-local function newTarget()
-    targetSeq=(targetSeq+1)%16
-    painEstimateUntil=0
-    evaluateAuras()
-end
-redrawAuras()
-
-local signalsEnabled = true
-local casting, castingAt = false, 0
-local lastError, lastErrorAt, sequence = 'none', 0, 0
-
-local function redrawSignals()
-    marker:SetShown(signalsEnabled)
-    castingPixel:SetShown(signalsEnabled)
-    errorPixel:SetShown(signalsEnabled)
-    for _, t in ipairs(bits) do t:SetShown(signalsEnabled) end
-    marker08:SetShown(signalsEnabled)
-    shieldPixel:SetShown(signalsEnabled)
-    painPixel:SetShown(signalsEnabled)
-    successPixel:SetShown(signalsEnabled)
-    for _,t in ipairs(successBits) do t:SetShown(signalsEnabled) end
-    for _,t in ipairs(targetBits) do t:SetShown(signalsEnabled) end
-    if not signalsEnabled then return end
-    if casting then castingPixel:SetColorTexture(0,1,0,1)
-    else castingPixel:SetColorTexture(.3,.3,.3,1) end
-    if lastError == 'range' then errorPixel:SetColorTexture(1,.5,0,1)
-    elseif lastError == 'los' then errorPixel:SetColorTexture(.7,0,1,1)
-    elseif lastError == 'facing' then errorPixel:SetColorTexture(0,.7,1,1)
-    elseif lastError == 'failed' then errorPixel:SetColorTexture(1,0,0,1)
-    else errorPixel:SetColorTexture(.3,.3,.3,1) end
-    for i, t in ipairs(bits) do
-        if sequence % (2^i) >= 2^(i-1) then t:SetColorTexture(1,1,1,1)
-        else t:SetColorTexture(.25,.25,.25,1) end
-    end
-end
-local function recordError(reason)
-    -- UI_ERROR_MESSAGE often arrives alongside UNIT_SPELLCAST_FAILED.
-    -- Keep the specific reason instead of overwriting it with generic failure.
-    if reason == 'failed' and (lastError == 'range' or lastError == 'los' or lastError == 'facing')
-       and GetTime() - lastErrorAt < .5 then return end
-    lastError = reason
-    lastErrorAt = GetTime()
-    sequence = (sequence + 1) % 16
-    redrawSignals()
-end
-local function classifyError(message)
-    -- Global strings are locale-aware when supplied by the client.
-    -- Check inside pcall: combat-secret message comparisons may be prohibited.
-    if message == ERR_SPELL_OUT_OF_RANGE or message == ERR_OUT_OF_RANGE
-       or message == SPELL_FAILED_OUT_OF_RANGE then return 'range' end
-    if message == ERR_LINE_OF_SIGHT or message == SPELL_FAILED_LINE_OF_SIGHT
-       or message == SPELL_FAILED_VISION_OBSCURED then return 'los' end
-    if message == ERR_BADATTACKFACING or message == ERR_USE_BAD_ANGLE
-       or message == SPELL_FAILED_UNIT_NOT_INFRONT or message == SPELL_FAILED_NOT_INFRONT
-       or message == ERR_NOT_IN_FRONT_OF_TARGET then return 'facing' end
-    -- Fallback for a client whose global constants differ (English UI only).
-    local low = string.lower(message)
-    if string.find(low, 'out of range', 1, true) or string.find(low, 'too far away', 1, true) then return 'range' end
-    if string.find(low, 'line of sight', 1, true) or string.find(low, 'not in sight', 1, true) then return 'los' end
-    if string.find(low, 'facing the wrong way', 1, true) or
-       string.find(low, 'target needs to be in front', 1, true) or
-       string.find(low, 'not in front', 1, true) or
-       string.find(low, "aren't facing", 1, true) then return 'facing' end
-    return nil
-end
-local signalErrorCount = 0
-local function safeProcessSignal(event, ...)
-    local arg1, arg2 = ...
-    if event == 'UI_ERROR_MESSAGE' then
-        local reason = classifyError(arg2)
-        if reason then recordError(reason) end
-        return
-    end
-    if arg1 ~= 'player' then return end
-    if event == 'UNIT_SPELLCAST_START' or event == 'UNIT_SPELLCAST_CHANNEL_START' then
-        casting = true
-        castingAt = GetTime()
-        redrawSignals()
-    elseif event == 'UNIT_SPELLCAST_SUCCEEDED' then
-        casting = false
-        redrawSignals()
-        -- Modern events: unit, castGUID, spellID. Only record known successes.
-        recordSuccess(select(3,...))
-    elseif event == 'UNIT_SPELLCAST_STOP' or event == 'UNIT_SPELLCAST_CHANNEL_STOP' then
-        casting = false
-        redrawSignals()
-    elseif event == 'UNIT_SPELLCAST_FAILED' or event == 'UNIT_SPELLCAST_FAILED_QUIET'
-        or event == 'UNIT_SPELLCAST_INTERRUPTED' then
-        casting = false
-        recordError('failed')
-    end
-end
-local function signalEvent(event, ...)
-    if not signalsEnabled then return end
-    local ok = pcall(safeProcessSignal, event, ...)
-    if not ok then
-        signalErrorCount = signalErrorCount + 1
-        if signalErrorCount == 1 then
-            print('|cffffaa77PriestBridge: one or more spell event values are restricted on this client. The base bars still work.|r')
-        end
-    end
+    -- Safety net in case an end event is ever missed.
+    if casting and now - castStarted > 5 then casting = false end
+    if channeling and now - channelStarted > 5 then channeling = false end
+    if keysDirty then pcall(scanKeys) end
+    paintBar(hpBar, 'player', UnitHealthMax, UnitHealth)
+    paintBar(manaBar, 'player', UnitPowerMax, UnitPower, 0)
+    paintBar(targetBar, 'target', UnitHealthMax, UnitHealth)
+    heartbeat = (heartbeat + 1) % 16
+    keyTicks = keyTicks + 1
+    if keyTicks >= 5 then keyTicks, keyPage = 0, (keyPage + 1) % #ACTIONS end
+    draw(collect())
 end
 
-ROOT:RegisterEvent('PLAYER_ENTERING_WORLD')
-ROOT:RegisterEvent('PLAYER_TARGET_CHANGED')
-ROOT:RegisterEvent('UNIT_AURA')
-ROOT:RegisterEvent('UNIT_HEALTH')
-ROOT:RegisterEvent('UNIT_MAXHEALTH')
-ROOT:RegisterEvent('UNIT_POWER_UPDATE')
-ROOT:RegisterEvent('UNIT_MAXPOWER')
-ROOT:SetScript('OnEvent', function(self, event, unit)
-    if not unit or unit == 'player' or unit == 'target' then refresh() end
-    if event=='PLAYER_TARGET_CHANGED' then newTarget() end
-    if event=='UNIT_AURA' and (unit=='player' or unit=='target') then evaluateAuras() end
+local EVENTS = CreateFrame('Frame')
+for name in pairs(handlers) do pcall(function() EVENTS:RegisterEvent(name) end) end
+EVENTS:SetScript('OnEvent', function(_, event, ...)
+    if playerOnly[event] and (...) ~= 'player' then return end
+    pcall(handlers[event], ...)
 end)
-
-local SIGNALS = CreateFrame('Frame')
-local eventNames = {
-    'UI_ERROR_MESSAGE', 'UNIT_SPELLCAST_START', 'UNIT_SPELLCAST_STOP',
-    'UNIT_SPELLCAST_SUCCEEDED', 'UNIT_SPELLCAST_FAILED',
-    'UNIT_SPELLCAST_INTERRUPTED', 'UNIT_SPELLCAST_FAILED_QUIET',
-    'UNIT_SPELLCAST_CHANNEL_START', 'UNIT_SPELLCAST_CHANNEL_STOP'
-}
-for _, event in ipairs(eventNames) do
-    -- Event availability varies across private-server clients.
-    pcall(function() SIGNALS:RegisterEvent(event) end)
-end
-SIGNALS:SetScript('OnEvent', function(self, event, ...) signalEvent(event, ...) end)
-local elapsed = 0
-ROOT:SetScript('OnUpdate', function(self, dt)
-    elapsed = elapsed + dt
-    if elapsed >= .20 then
-        elapsed = 0
-        refresh()
-        if casting and GetTime() - castingAt > 8 then casting = false; redrawSignals() end
-        if lastError ~= 'none' and GetTime() - lastErrorAt > 2.5 then
-            lastError = 'none'; redrawSignals()
-        end
-        evaluateAuras()
-    end
+ROOT:SetScript('OnUpdate', update)
+local LOADER = CreateFrame('Frame')
+LOADER:RegisterEvent('ADDON_LOADED')
+LOADER:RegisterEvent('DISPLAY_SIZE_CHANGED')
+LOADER:SetScript('OnEvent', function(_, event, name)
+    if event == 'DISPLAY_SIZE_CHANGED' or name == 'PriestBridge' then layout() end
 end)
-redrawSignals()
-evaluateAuras()
+loadNames()
+layout()
+ROOT:Show()
 
-SLASH_PRIESTBRIDGE1 = '/priestbridge'
-SLASH_PRIESTBRIDGE2 = '/pb'
+SLASH_PRIESTBRIDGE1, SLASH_PRIESTBRIDGE2 = '/priestbridge', '/pb'
 SlashCmdList.PRIESTBRIDGE = function(msg)
-    if msg == 'hide' then ROOT:Hide()
+    msg = string.lower(msg or '')
+    if CORNERS[msg] then
+        if type(PriestBridgeSettings) ~= 'table' then PriestBridgeSettings = {} end
+        PriestBridgeSettings.corner = msg
+        layout()
+    elseif msg == 'hide' then ROOT:Hide()
     elseif msg == 'show' then ROOT:Show()
-    elseif msg == 'signals off' then signalsEnabled = false; redrawSignals()
-    elseif msg == 'signals on' then signalsEnabled = true; redrawSignals()
-    elseif msg == 'test range' then recordError('range')
-    elseif msg == 'test los' then recordError('los')
-    elseif msg == 'test facing' then recordError('facing')
-    elseif msg == 'test failed' then recordError('failed')
-    elseif msg == 'test cast' then casting = not casting; castingAt = GetTime(); redrawSignals()
-    elseif msg == 'test pain' then recordSuccess(589)
-    elseif msg == 'test shield' then recordSuccess(17)
-    elseif msg == 'test mindblast' then recordSuccess(8092)
-    elseif msg == 'test target' then newTarget()
-    elseif msg == 'auras' then evaluateAuras(); print('PriestBridge aura status: shield='..shieldState..', pain='..painState..' (estimated=cast timer; unknown=unreadable)')
+    elseif msg == 'keys' then
+        scanKeys()
+        for _, action in ipairs(ACTIONS) do
+            print('PriestBridge ' .. action .. ': ' .. (foundKeys[action] and foundKeys[action].text or 'no key found'))
+        end
+    elseif msg == 'gcd' then
+        print('PriestBridge global cooldown source: ' ..
+            (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v0.23.2: /pb show|hide|bindings|signals on/off|auras|test pain|test shield|test target|test range|test los|test facing|test cast')
-    end
-end
-
-
--- v0.23 Action Semantics + farming events: read-only optical metadata sidecar.
--- The first 160px of PriestBridge is unchanged, including all combat signals.
--- 32 8x8 tiles at x=180..250 y=20..58 encode 96 bytes as RGB values.
--- Header: 0xA6, version 1, seqLE16, length, sumLE16, UTF-8 payload.
--- A packet is repeated across four OnUpdate cycles to survive capture timing.
--- No filesystem/network calls, hooks that replace game functions, or protected inputs.
-local SEM = CreateFrame('Frame')
-local semTiles = {}
-for i=1,32 do
-    local col=(i-1)%8
-    local row=math.floor((i-1)/8)
-    semTiles[i]=squareOnRow(180 + col*10, 20 + row*10, 8, 0, 0, 0)
-end
-local semMarkerA = squareOnRow(180,0,8, 0,.75,.35)
-local semMarkerB = squareOnRow(196,0,8, .75,.4,0)
-local semSeq=0
-local semGeneration=0
-local semBindings={}
-local semBindingIndex=1
-local semEvents={}
-local semCurrent=nil
-local semRepeat=0
-local semLastScan=0
-local semDirty=true
-local semFingerprint=nil
-local semEventStreak=0
-local semBindingsSent=0
-local function safeText(v)
-    if type(v)~='string' and type(v)~='number' then return '' end
-    if issecretvalue and issecretvalue(v) then return '' end
-    if canaccessvalue and not canaccessvalue(v) then return '' end
-    return tostring(v):gsub('[|\r\n\t]',' ')
-end
-local function emitSem(text)
-    if #semEvents >= 70 then table.remove(semEvents, 1) end
-    table.insert(semEvents, string.sub(text,1,89))
-end
-local function encodedPacket(msg)
-    semSeq=(semSeq+1)%65536
-    msg=string.sub(msg or '',1,89)
-    local len=#msg
-    local sum=0
-    for i=1,len do sum=(sum+string.byte(msg,i))%65536 end
-    sum=(sum+semSeq+len)%65536
-    local bytes={166,1,semSeq%256, math.floor(semSeq/256),len,sum%256,math.floor(sum/256)}
-    for i=1,len do bytes[#bytes+1]=string.byte(msg,i) end
-    for i=1,32 do
-        local k=3*(i-1)
-        semTiles[i]:SetColorTexture((bytes[k+1] or 0)/255,
-                                    (bytes[k+2] or 0)/255,
-                                    (bytes[k+3] or 0)/255,1)
-    end
-end
-local function slotFromCommand(cmd)
-    local n=string.match(cmd,'^ACTIONBUTTON(%d+)$')
-    if n then
-        local page=1
-        if GetActionBarPage then
-            local ok,p=pcall(GetActionBarPage)
-            if ok and type(p)=='number' then page=p end
-        end
-        return (page-1)*12+tonumber(n)
-    end
-    local bars={MULTIACTIONBAR1BUTTON=60, MULTIACTIONBAR2BUTTON=48,
-                MULTIACTIONBAR3BUTTON=24, MULTIACTIONBAR4BUTTON=36,
-                MULTIACTIONBAR5BUTTON=144, MULTIACTIONBAR6BUTTON=156,
-                MULTIACTIONBAR7BUTTON=168}
-    for prefix,offset in pairs(bars) do
-        local index=string.match(cmd,'^'..prefix..'(%d+)$')
-        if index then return offset+tonumber(index) end
-    end
-    return nil
-end
-local function resolveCommand(cmd)
-    local slot=slotFromCommand(cmd)
-    if not slot or not GetActionInfo then return 'binding',0,cmd end
-    local ok,kind,id=pcall(GetActionInfo,slot)
-    if not ok or type(kind)~='string' or type(id)~='number' then
-        return 'slot',slot,'slot '..slot
-    end
-    local name=''
-    if kind=='spell' then
-        if C_Spell and C_Spell.GetSpellName then
-            local o,v=pcall(C_Spell.GetSpellName,id); if o then name=safeText(v) end
-        elseif GetSpellInfo then
-            local o,v=pcall(GetSpellInfo,id); if o then name=safeText(v) end
-        end
-    elseif kind=='item' then
-        if GetItemInfo then
-            local o,v=pcall(GetItemInfo,id); if o then name=safeText(v) end
-        end
-        if GetItemSpell then
-            local o,spell=pcall(GetItemSpell,id)
-            if o and safeText(spell)~='' then name=name..' > '..safeText(spell) end
-        end
-    elseif kind=='macro' then
-        if GetMacroInfo then
-            local o,v=pcall(GetMacroInfo,id); if o then name=safeText(v) end
-        end
-        if GetMacroItem then
-            local o,v=pcall(GetMacroItem,id)
-            if o and safeText(v)~='' then name=name..' > '..safeText(v) end
-        end
-        if GetMacroSpell then
-            local o,v=pcall(GetMacroSpell,id)
-            if o and safeText(v)~='' then name=name..' > '..safeText(v) end
-        end
-    end
-    if name=='' then name=kind..' '..id end
-    return kind,id,name
-end
-local function rebuildSemBindings()
-    if InCombatLockdown then
-        local ok,combat=pcall(InCombatLockdown)
-        if ok and combat then return end
-    end
-    local rows={}
-    -- GetBinding(i) returns command, primary-key, secondary-key.
-    -- pcall adds a leading success flag: r[2]=command, r[3]=primary,
-    -- r[4]=secondary. The old j=4 loop discarded almost all bindings.
-    -- Preserve returned count even when the secondary key is nil.
-    local function pack(...) return {n=select('#',...), ...} end
-    if type(GetNumBindings)=='function' and type(GetBinding)=='function' then
-        local ok,count=pcall(GetNumBindings)
-        if ok and type(count)=='number' then
-            for i=1,math.min(count,350) do
-                local r=pack(pcall(GetBinding,i))
-                if r[1] and type(r[2])=='string' then
-                    local cmd=r[2]
-                    for j=3,r.n do
-                        local key=safeText(r[j])
-                        if key~='' then
-                            local kind,id,name=resolveCommand(cmd)
-                            rows[#rows+1]=key..'|'..cmd..'|'..kind..'|'..id..'|'..name
-                        end
-                    end
-                end
-            end
-        end
-    end
-    -- Transmit action-bar bindings first. Spell/item recordings depend on these,
-    -- while movement, chat and interface shortcuts can follow later.
-    local function priority(row)
-        local _,cmd=string.match(row,'^([^|]+)|([^|]+)|')
-        cmd=cmd or ''
-        if string.match(cmd,'^ACTIONBUTTON') or string.match(cmd,'^MULTIACTIONBAR') then return 0 end
-        if string.match(cmd,'^CLICK ') then return 1 end
-        if string.find(cmd,'TARGET',1,true) or string.find(cmd,'INTERACT',1,true) then return 2 end
-        if string.find(cmd,'MOVE',1,true) or string.find(cmd,'STRAFE',1,true)
-           or string.find(cmd,'TURN',1,true) then return 3 end
-        return 4
-    end
-    table.sort(rows,function(a,b)
-        local pa,pb=priority(a),priority(b)
-        if pa~=pb then return pa<pb end
-        return a<b
-    end)
-    semDirty=false
-    local fingerprint=table.concat(rows,'\n')
-    if fingerprint==semFingerprint then return end
-    semFingerprint=fingerprint
-    semGeneration=(semGeneration+1)%256
-    for i,msg in ipairs(rows) do rows[i]='B|'..semGeneration..'|'..msg end
-    semBindings=rows
-    semBindingIndex=1
-    semBindingsSent=0
-    semEventStreak=0
-    emitSem('R|'..semGeneration..'|'..#rows)
-end
-local function semanticEvent(event, ...)
-    local first, second, third = ...
-    local ok=pcall(function()
-        if event=='UNIT_SPELLCAST_SUCCEEDED' or event=='UNIT_SPELLCAST_CHANNEL_START'
-           or event=='UNIT_SPELLCAST_START' or event=='UNIT_SPELLCAST_FAILED'
-           or event=='UNIT_SPELLCAST_INTERRUPTED' then
-            local unit=first
-            if unit~='player' then return end
-            local spellId=third
-            if type(spellId)~='number' then return end
-            local name=spellName(spellId) or ''
-            local tag=event=='UNIT_SPELLCAST_SUCCEEDED' and 'S'
-                   or event=='UNIT_SPELLCAST_CHANNEL_START' and 'H'
-                   or event=='UNIT_SPELLCAST_START' and 'T' or 'F'
-            emitSem(tag..'|'..spellId..'|'..safeText(name))
-        elseif event=='PLAYER_TARGET_CHANGED' then
-            -- Describe a selection, not a successful attack. Combat-restricted
-            -- values may be secret: leave identity/status unknown if unreadable.
-            local kind, life, name='unknown','unknown',''
-            local ok,exists=pcall(UnitExists,'target')
-            local readableExists=ok and (not issecretvalue or not issecretvalue(exists))
-            if readableExists and type(exists)=='boolean' and not exists then
-                kind='none'; life='none'
-            elseif readableExists and type(exists)=='boolean' and exists then
-                local a,b=pcall(UnitCanAttack,'player','target')
-                if a and (not issecretvalue or not issecretvalue(b)) and type(b)=='boolean' then
-                    kind=b and 'hostile' or 'nonhostile'
-                end
-                local c,d=pcall(UnitIsDeadOrGhost,'target')
-                if c and (not issecretvalue or not issecretvalue(d)) and type(d)=='boolean' then
-                    life=d and 'dead' or 'alive'
-                end
-                local e,n=pcall(UnitName,'target')
-                if e then name=string.sub(safeText(n),1,36) end
-            end
-            emitSem('G|'..targetSeq..'|'..kind..'|'..life..'|'..name)
-        elseif event=='PLAYER_REGEN_DISABLED' then
-            emitSem('D|combat_start')
-        elseif event=='PLAYER_REGEN_ENABLED' then
-            emitSem('D|combat_end')
-        elseif event=='LOOT_OPENED' or event=='LOOT_READY' then
-            local count=0
-            if type(GetNumLootItems)=='function' then
-                local ok,n=pcall(GetNumLootItems)
-                if ok and type(n)=='number' then count=math.max(0,math.min(n,99)) end
-            end
-            emitSem('L|'..(event=='LOOT_OPENED' and 'opened' or 'ready')..'|'..count)
-        elseif event=='LOOT_SLOT_CLEARED' then
-            local slot=type(first)=='number' and first or 0
-            emitSem('L|slot_cleared|'..slot)
-        elseif event=='LOOT_CLOSED' then
-            emitSem('L|closed|0')
-        elseif event=='UPDATE_BINDINGS' or event=='ACTIONBAR_SLOT_CHANGED'
-               or event=='ACTIONBAR_PAGE_CHANGED' or event=='GET_ITEM_INFO_RECEIVED'
-               or event=='UPDATE_MACROS' or event=='PLAYER_ENTERING_WORLD' then
-            semDirty=true
-        elseif event=='UNIT_AURA' then
-            if first~='player' then return end
-            local foods={'Food','Drink','Recently Bandaged'}
-            for _,aura in ipairs(foods) do
-                if findAuraSafely('player',aura,'HELPFUL')=='present' or
-                   findAuraSafely('player',aura,'HARMFUL')=='present' then
-                    -- Positive aura evidence only; absence/secret is never a failure.
-                    if not SEM['lastAura'..aura] or GetTime()-SEM['lastAura'..aura]>8 then
-                        SEM['lastAura'..aura]=GetTime()
-                        emitSem('A|'..aura..'|present')
-                    end
-                end
-            end
-        end
-    end)
-    if not ok then return end -- client restrictions must not break base telemetry
-end
-for _,ev in ipairs({'PLAYER_ENTERING_WORLD','UPDATE_BINDINGS','ACTIONBAR_SLOT_CHANGED',
-    'ACTIONBAR_PAGE_CHANGED','GET_ITEM_INFO_RECEIVED','UPDATE_MACROS',
-    'UNIT_SPELLCAST_SUCCEEDED','UNIT_SPELLCAST_START','UNIT_SPELLCAST_CHANNEL_START',
-    'UNIT_SPELLCAST_FAILED','UNIT_SPELLCAST_INTERRUPTED','UNIT_AURA',
-    'PLAYER_TARGET_CHANGED','PLAYER_REGEN_DISABLED','PLAYER_REGEN_ENABLED',
-    'LOOT_OPENED','LOOT_READY','LOOT_SLOT_CLEARED','LOOT_CLOSED'}) do
-    pcall(function() SEM:RegisterEvent(ev) end)
-end
-SEM:SetScript('OnEvent',function(_, event, ...) semanticEvent(event, ...) end)
-
--- Post-hooks are observational, do not replace protected game functionality.
-if type(hooksecurefunc)=='function' then
-    if type(UseAction)=='function' then
-        pcall(function() hooksecurefunc('UseAction', function(slot)
-            if type(slot)=='number' then
-                local kind,id,name=resolveCommand('ACTIONBUTTON'..slot)
-                -- UseAction reports the actual slot; GetActionInfo is more precise.
-                local ok,k,i=pcall(GetActionInfo,slot)
-                if ok and type(k)=='string' and type(i)=='number' then
-                    kind,id=k,i
-                    if k=='spell' then name=spellName(i) or name
-                    elseif k=='item' and GetItemInfo then
-                        local yes,n=pcall(GetItemInfo,i); if yes then name=safeText(n) end
-                    end
-                end
-                emitSem('C|'..slot..'|'..safeText(kind)..'|'..safeText(id)..'|'..safeText(name))
-            end
-        end) end)
-    end
-    if C_Container and type(C_Container.UseContainerItem)=='function' then
-        pcall(function() hooksecurefunc(C_Container,'UseContainerItem',function(bag,slot)
-            local item=0
-            if C_Container.GetContainerItemID then
-                local ok,v=pcall(C_Container.GetContainerItemID,bag,slot)
-                if ok and type(v)=='number' then item=v end
-            end
-            emitSem('I|'..item..'|'..bag..'|'..slot)
-        end) end)
-    end
-end
-local semTimer=0
-SEM:SetScript('OnUpdate',function(_,dt)
-    semTimer=semTimer+dt
-    if semTimer<.20 then return end
-    semTimer=0
-    if semDirty and GetTime()-semLastScan >= 2 then
-        semLastScan=GetTime()
-        pcall(rebuildSemBindings)
-    end
-    if not semCurrent or semRepeat<=0 then
-        local haveEvents = #semEvents>0
-        local haveBindings = #semBindings>0
-        -- The old event-first FIFO could *starve binding packets indefinitely*
-        -- during a busy farming demonstration (casts, target switches, looting).
-        -- Interleave the catalog and game events. For the first 24 bindings,
-        -- alternate; afterward reserve every third packet for a binding.
-        local warmingUp = semBindingsSent<math.min(#semBindings,24)
-        local sendBinding = haveBindings and (not haveEvents or
-            semEventStreak >= (warmingUp and 1 or 2))
-        if sendBinding then
-            semCurrent=semBindings[semBindingIndex]
-            semBindingIndex=semBindingIndex%#semBindings+1
-            semBindingsSent=semBindingsSent+1
-            semEventStreak=0
-            semRepeat=3
-        elseif haveEvents then
-            semCurrent=table.remove(semEvents,1)
-            semEventStreak=semEventStreak+1
-            semRepeat=4
-        else
-            semCurrent='P|0'
-            semRepeat=3
-        end
-        encodedPacket(semCurrent)
-    end
-    semRepeat=semRepeat-1
-end)
-
--- Client-side diagnostics: no server access and no gameplay automation.
--- Run /pb bindings *out of combat* to inspect enumeration and packet backlog.
-local previousPriestBridgeSlash = SlashCmdList.PRIESTBRIDGE
-SlashCmdList.PRIESTBRIDGE=function(msg)
-    if msg=='bindings' then
-        local count=0
-        if type(GetNumBindings)=='function' then
-            local ok,n=pcall(GetNumBindings)
-            if ok and type(n)=='number' then count=n end
-        end
-        print('PriestBridge bindings: API entries='..count..', resolved='..#semBindings..
-              ', generation='..semGeneration..', transmitted='..semBindingsSent..
-              ', queued events='..#semEvents)
-        if #semBindings==0 then
-            print('PriestBridge: no bindings were enumerated. Try /reload outside combat.')
-        else
-            print('PriestBridge next record: '..semBindings[semBindingIndex])
-        end
-    else
-        previousPriestBridgeSlash(msg)
+        print('PriestBridge v1.7.2: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

@@ -1,1282 +1,1091 @@
-"""GUI + F7 calibration, F8 start/pause, F9 emergency stop.
-
-Opt-in background PostMessage support for a visible WoW window. No client memory
-or injected code. All modes default to dry-run on every launch.
-"""
+"""The PriestBot window. F8 starts or stops, F9 stops at once, F7 shows the overlay."""
 from __future__ import annotations
-import os
+
 import json
+import os
 from pathlib import Path
 import queue
+import subprocess
 import sys
 import threading
 import time
-import traceback
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-from .config import Config, CONFIG_PATH
-from .engine import PriestEngine
-from .keybindings import ACTION_LABELS, validate_bindings
+from tkinter import filedialog, messagebox
+
+from . import __version__, notify, patrol, widgets as ui
+from .bot import Bot, Watcher
+from .config import Config
+from .keybindings import ACTION_LABELS, binding_from_event, normalize_binding
+from .loot import QUALITIES, USEFUL_ITEMS, parse_items, signature
+from .overlay import HotkeyFilter, Overlay
+from .protocol import State
+from .setup_check import DONE, TODO, WARNING, Setup, addon_is_current, next_step, steps
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+LOG_PATH = ROOT_DIR / "priestbot.log"
+WINDOWS = sys.platform == "win32"
+TURN_S = .3  # when turning without the walking support, in background mode
+NOTICE_S = 6.0  # how long the overlay shows an answer about the route
+HOTKEYS = {"f8": "toggle", "f6": "record", "shift+f6": "patrol", "f7": "overlay"}
+SCREENS = ("Play", "Spells", "Moving", "Looting", "Settings", "Help")
+
+SPELL_GROUPS = (
+    ("Attacks", (
+        ("mind_blast", "Your main attack, used whenever it is ready"),
+        ("pain", "Damage over time, renewed when it runs out"),
+        ("mind_flay", "Fills the time between the others"),
+        ("devouring_plague", "Extra damage over time, Undead priests only"),
+        ("sw_death", "Finishes a target that is almost dead"),
+        ("vampiric_embrace", "Your damage heals you"),
+        ("wand", "Saves mana and finishes weak targets"))),
+    ("Protection and buffs", (
+        ("shield", "Before a pull, and again when Weakened Soul is gone"),
+        ("heal", "Leaves Shadowform to heal in an emergency"),
+        ("shadowform", "Turned on again when it is missing"),
+        ("inner_fire", "Renewed between fights"),
+        ("fortitude", "Renewed between fights"),
+        ("psychic_scream", "Fears when several enemies attack and your health is low"))),
+    ("Resting", (
+        ("drink", "Your water, between fights"),
+        ("food", "Your food, between fights"))),
+    ("Targeting and movement", (
+        ("next_target", "Finds the next enemy"),
+        ("turn", "Used to look around and face the enemy"),
+        ("turn_left", "Used to look around and face the enemy"),
+        ("forward", "Walks to enemies and along your route"),
+        ("jump", "Gets over small obstacles"),
+        ("last_target", "Selects the body to loot"),
+        ("interact", "Walks to the body and opens it"))),
+)
+SLIDERS = (  # config field, title, sentence
+    ("shield_below", "Emergency shield", "Cast Power Word: Shield in a fight when health drops below"),
+    ("heal_below", "Emergency heal", "Leave Shadowform and cast Flash Heal when health drops below"),
+    ("conserve_mana", "Save mana", "Use only Shadow Word: Pain and the wand when mana is below"),
+    ("wand_finish_below", "Finish with the wand", "Switch to the wand when the target's health is below"),
+    ("rest_mana_below", "Drink", "Rest after a fight when mana is below"),
+    ("rest_health_below", "Eat", "Rest after a fight when health is below"),
+)
+QUALITY_COLORS = ("#9d9d9d", "#ffffff", "#1eff00", "#4a9bff", "#c069ff", "#ff8000")
+ICONS = {DONE: ("✓", ui.BRIGHT_GREEN), WARNING: ("!", ui.AMBER), TODO: ("➜", ui.AMBER)}
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("PriestBot 0.23.3 - Farming Demonstrations")
-        root.geometry("1010x1020")
-        if sys.platform == "win32":
-            try:
-                from .icon_asset import create_priest_icon
-                root.iconbitmap(str(create_priest_icon(Path(__file__).resolve().parents[1])))
-            except (AttributeError, OSError, ImportError):
-                pass  # Cosmetic window icon must not prevent startup.
+        root.title(f"PriestBot {__version__}")
+        root.configure(bg=ui.BG)
+        ui.set_scale(root)
+        height = min(ui.px(790), root.winfo_screenheight() - ui.px(90))
+        root.geometry(f"{ui.px(640)}x{height}")
+        root.minsize(ui.px(560), ui.px(520))
         self.cfg = Config.load()
-        # Never inherit LIVE INPUT from an older copied config.json at startup.
-        # The user must explicitly enable real keys in each app session.
-        self.cfg.dry_run = True
-        self.live = tk.BooleanVar(value=False)
-        self.drink = tk.BooleanVar(value=self.cfg.enable_drink)
-        self.damage_mode = tk.StringVar(value=self.cfg.main_damage)
-        self.telemetry_source = tk.StringVar(value=self.cfg.telemetry_source)
-        self.input_mode = tk.StringVar(value=self.cfg.input_mode)
-        self.background_test_cancel = threading.Event()
-        self.shield = tk.BooleanVar(value=self.cfg.use_shield)
-        self.pain = tk.BooleanVar(value=self.cfg.use_pain)
-        self.heal = tk.BooleanVar(value=self.cfg.use_heal)
-        self.melee_oom = tk.BooleanVar(value=self.cfg.melee_when_oom)
-        self.movement = tk.BooleanVar(value=self.cfg.enable_movement)
-        self.processes = tk.StringVar(value=", ".join(self.cfg.allowed_processes))
-        self.learn_record = tk.BooleanVar(value=self.cfg.learning_record_gameplay)
-        self.learn_corrections = tk.BooleanVar(value=self.cfg.learning_record_corrections)
-        self.learn_mouse = tk.BooleanVar(value=self.cfg.learning_record_mouse)
-        self.learn_all_keys = tk.BooleanVar(value=self.cfg.learning_record_all_keys)
-        self.demo_capture_paused = tk.BooleanVar(value=False)
-        self.demo_mouse_listener = None
-        self.learn_auto = tk.BooleanVar(value=self.cfg.learning_auto_train)
-        self.demo_recorder = None
-        self.semantic_packet_count = 0
-        self.bot_recorder = None
-        self.demo_stop = threading.Event()
-        self.demo_thread = None
-        self.training_running = False
-        self.vision_training_running = False
-        self.state_text = tk.StringVar(value="Idle. Press F7 in WoW to capture calibration image.")
-        self.values_text = tk.StringVar(value="HP --  |  Mana --  |  Target --")
-        self.aura_text = tk.StringVar(value="Shield: --   |   Pain: --   |   Last confirmed cast: --")
-        self.target_text = tk.StringVar(value="Target generation: --   |   Spell events: --")
-        self.decision_text = tk.StringVar(value="Decision: idle")
-        self.calibration_text = tk.StringVar(value="Bar calibration: " + self.calibration_summary())
-        self.events = queue.Queue()
-        self.worker = None
-        self.stop_flag = threading.Event()
-        self.running = False
-        self.log_area = None
+        self.cfg.save()
+        self.events: queue.Queue = queue.Queue()
+        self.stop = threading.Event()
+        self.closed = threading.Event()
+        self.worker: threading.Thread | None = None
         self.listener = None
-        self.build()
-        self.show_last_update_status()
-        self.root.after(120, self.poll_events)
-        if sys.platform == "win32":
-            self.root.after(650, self._repair_shortcut_after_upgrade)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.watcher: Watcher | None = None
+        # Real key presses are off at every launch, on purpose.
+        self.mode = tk.StringVar(value="practice")
+        self.setup = Setup()
+        self.keys: dict[str, str] | None = None
+        self.shown_steps = None
+        self.last_line, self.repeats = "", 0
+        self.capturing: str | None = None
+        self.live = False  # the current run presses keys
+        self.recorder: patrol.Recorder | None = None
+        self.outcome = ""  # why the last run ended
+        self.notice, self.notice_until = "", 0.0
+        self._build()
+        self.overlay = Overlay(root, self.cfg.overlay_at, lambda x, y: self._save(overlay_at=[x, y]),
+                               lambda: self.toggle(from_game=True), self.switch_mode, self.toggle_recording,
+                               self.toggle_patrol, self.toggle_overlay)
+        self._update_overlay()
+        self.overlay.show(self.cfg.overlay)
+        self._show_update_result()
+        if WINDOWS:
+            self._windows_icon()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind_all("<MouseWheel>", self._wheel)
+        root.bind("<KeyPress>", self._captured)
+        self._start_hotkeys()
+        self._refresh()
+        root.after(100, self._poll)
+
+    # ------------------------------------------------------------------ layout
+    def _build(self) -> None:
+        nav = tk.Frame(self.root, bg=ui.BG, padx=ui.px(14), pady=ui.px(10))
+        nav.pack(fill="x")
+        self.tabs, self.screens = {}, {}
+        for name in SCREENS:
+            self.tabs[name] = ui.Button(nav, name, lambda n=name: self.show(n), ui.CARD)
+            self.tabs[name].pack(side="left", padx=(0, ui.px(4)))
+        ui.label(nav, f"Version {__version__}", 9, ui.MUTED).pack(side="right")
+        self.body = tk.Frame(self.root, bg=ui.BG, padx=ui.px(16))
+        self.body.pack(fill="both", expand=True)
+        for name in SCREENS:
+            if name == "Play":
+                self.screens[name] = tk.Frame(self.body, bg=ui.BG)
+                self._build_play(self.screens[name])
+            else:
+                self.screens[name] = ui.Scrolling(self.body)
+                getattr(self, "_build_" + name.lower())(self.screens[name].inside)
+        self.show("Play")
+
+    def show(self, name: str) -> None:
+        self._end_capture()
+        self.screen = name
+        for other, frame in self.screens.items():
+            self.tabs[other].set(other, ui.PURPLE if other == name else ui.CARD)
+            frame.pack_forget()
+        self.screens[name].pack(fill="both", expand=True)
+
+    def show_spells(self) -> None:
+        self.show("Spells")
+
+    def show_moving(self) -> None:
+        self.show("Moving")
+
+    def _build_play(self, page) -> None:
+        self.banner = tk.Frame(page, bg=ui.CARD, padx=ui.px(14), pady=ui.px(11))
+        self.banner.pack(fill="x", pady=(0, ui.px(10)))
+        self.status = ui.label(self.banner, "", 15, bold=True, wrap=560)
+        self.status.pack(fill="x")
+        self.hint = ui.label(self.banner, "", 10, ui.MUTED, wrap=560)
+        self.hint.pack(fill="x")
+
+        self.checklist = ui.card(page)
+
+        choices = tk.Frame(page, bg=ui.BG)
+        choices.pack(fill="x", pady=(0, ui.px(10)))
+        choices.columnconfigure((0, 1), weight=1, uniform="half")
+        ui.Choice(choices, "Practice", "Only shows what it would press. Nothing is pressed.",
+                  "practice", self.mode, ui.PURPLE).grid(row=0, column=0, sticky="ew", padx=(0, ui.px(5)))
+        ui.Choice(choices, "Play for me", "Presses your keys in WoW and fights for you.",
+                  "live", self.mode, ui.GREEN).grid(row=0, column=1, sticky="ew", padx=(ui.px(5), 0))
+        self.mode.trace_add("write", lambda *_: self._refresh())
+
+        self.start_button = ui.Button(page, "Start", self.toggle, ui.GREEN, size=15, height=58)
+        self.start_button.pack(fill="x")
+        keys = tk.Frame(page, bg=ui.BG)
+        keys.pack(fill="x", pady=(ui.px(4), ui.px(10)))
+        self.overlay_button = ui.Button(keys, "Show overlay in WoW   F7", self.toggle_overlay, ui.LINE, 9, 30, 200)
+        self.overlay_button.pack(side="right")
+        ui.label(keys, "In the game: F8 starts and stops. F9 always stops at once.", 9,
+                 ui.MUTED, wrap=340).pack(side="left")
+
+        meters = tk.Frame(page, bg=ui.BG)
+        meters.pack(fill="x", pady=(0, ui.px(10)))
+        self.meters = {}
+        for i, (name, color) in enumerate((("Health", "#2c8a4b"), ("Mana", "#2f6fd0"), ("Target", "#b33a3a"))):
+            meters.columnconfigure(i, weight=1, uniform="meter")
+            self.meters[name] = ui.Meter(meters, name, color)
+            self.meters[name].grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else ui.px(6), 0))
+
+        ui.label(page, "What happened", 10, bold=True).pack(fill="x", pady=(0, ui.px(4)))
+        self.log_area = tk.Text(page, height=5, state="disabled", wrap="word", font=(ui.FONT, 9), bg=ui.CARD,
+                                fg=ui.MUTED, bd=0, highlightthickness=0, padx=ui.px(10), pady=ui.px(8))
+        self.log_area.pack(fill="both", expand=True, pady=(0, ui.px(14)))
+
+    def _switch_row(self, page, title, detail, value, command) -> ui.Switch:
+        """A switch with its explanation. Clicking the words works too."""
+        row = tk.Frame(page, bg=page["bg"])
+        row.pack(fill="x", pady=ui.px(5))
+        switch = ui.Switch(row, value, command)
+        switch.pack(side="left", anchor="n", padx=(0, ui.px(10)))
+        words = tk.Frame(row, bg=page["bg"])
+        words.pack(side="left", fill="x", expand=True)
+        parts = [ui.label(words, title, 10, bold=True)]
+        if detail:
+            parts.append(ui.label(words, detail, 9, ui.MUTED, wrap=480))
+        for part in parts:
+            part.pack(fill="x")
+            part.configure(cursor="hand2")
+            part.bind("<Button-1>", lambda _: switch.press())
+        return switch
+
+    def _build_spells(self, page) -> None:
+        ui.label(page, "Your spells and keys", 15, bold=True).pack(fill="x")
+        self.spells_hint = ui.label(page, "", 10, ui.MUTED, wrap=560)
+        self.spells_hint.pack(fill="x", pady=(0, ui.px(10)))
+        self.key_buttons, self.auto_buttons, self.spell_switches = {}, {}, {}
+        for group, spells in SPELL_GROUPS:
+            box = ui.card(page)
+            ui.label(box, group, 11, bold=True).pack(fill="x")
+            for action, detail in spells:
+                line = tk.Frame(box, bg=ui.CARD)
+                line.pack(fill="x")
+                right = tk.Frame(line, bg=ui.CARD)
+                right.pack(side="right")
+                self.auto_buttons[action] = ui.Button(right, "Reset", lambda a=action: self.set_key(a, None),
+                                                      ui.CARD, 9, 28)
+                self.key_buttons[action] = ui.Button(right, "", lambda a=action: self._capture(a), ui.LINE, 9, 30, 120)
+                self.key_buttons[action].pack(side="right")
+                left = tk.Frame(line, bg=ui.CARD)
+                left.pack(side="left", fill="x", expand=True)
+                self.spell_switches[action] = self._switch_row(
+                    left, ACTION_LABELS[action], detail, action not in self.cfg.disabled,
+                    lambda on, a=action: self._use_spell(a, on))
+
+    def _build_moving(self, page) -> None:
+        ui.label(page, "Moving", 15, bold=True).pack(fill="x")
+        ui.label(page, "PriestBot walks in a straight line and does not see walls, cliffs or water. Use it on open "
+                       "ground and stay nearby. It moves only while WoW is the active window.",
+                 10, ui.MUTED, wrap=560).pack(fill="x", pady=(0, ui.px(10)))
+        box = ui.card(page)
+        self._switch_row(box, "Look around for enemies", "Turns in a circle when there is no enemy in front of you.",
+                         self.cfg.search, lambda on: self._change_moving(search=on))
+        self.walk_switch = self._switch_row(box, "Walk to enemies", "Walks until your first spell reaches the enemy. Gives up after "
+                         "10 seconds.", self.cfg.walk, lambda on: self._change_moving(walk=on))
+        self.patrol_switch = self._switch_row(
+            box, "Patrol my route", "Walks your route back and forth between fights. Shift+F6 in the game does the same.",
+            self.cfg.patrol, lambda on: self._change_moving(patrol=on))
+        box = ui.card(page)
+        ui.label(box, "Your patrol route", 11, bold=True).pack(fill="x")
+        ui.label(box, "In WoW, press F6. Walk the way you want PriestBot to walk, then press F6 again. "
+                      "The button here does the same.", 9, ui.MUTED, wrap=540).pack(fill="x")
+        self.route_map = tk.Canvas(box, height=ui.px(190), bg=ui.BG, bd=0, highlightthickness=0)
+        self.route_map.pack(fill="x", pady=ui.px(8))
+        self.route_map.bind("<Configure>", lambda _: self._draw_route())
+        self.route_message = ui.label(box, "", 10, ui.MUTED, wrap=540)
+        self.route_message.pack(fill="x", pady=(0, ui.px(6)))
+        row = tk.Frame(box, bg=ui.CARD)
+        row.pack(fill="x")
+        self.record_button = ui.Button(row, "Start recording", self.toggle_recording, ui.PURPLE, width=170)
+        self.record_button.pack(side="left")
+        ui.Button(row, "Delete route", self.delete_route).pack(side="left", padx=ui.px(8))
+        self._describe_route()
+
+    def _build_looting(self, page) -> None:
+        ui.label(page, "Looting", 15, bold=True).pack(fill="x")
+        ui.label(page, "After a kill, PriestBot walks to the body and takes only what you choose here. It "
+                       "switches off WoW's own Auto Loot, so that these rules decide.",
+                 10, ui.MUTED, wrap=560).pack(fill="x", pady=(0, ui.px(10)))
+        self.loot_draft = {"loot": self.cfg.loot, "loot_money": self.cfg.loot_money, "loot_quest": self.cfg.loot_quest,
+                           "loot_walk": self.cfg.loot_walk}
+        self.quality_draft = set(self.cfg.loot_quality)
+
+        def flag(name):
+            def change(on):
+                self.loot_draft[name] = on
+                self._loot_changed()
+            return change
+
+        def quality(number):
+            def change(on):
+                (self.quality_draft.add if on else self.quality_draft.discard)(number)
+                self._loot_changed()
+            return change
+        box = ui.card(page)
+        self._switch_row(box, "Loot my kills", "", self.cfg.loot, flag("loot"))
+        self._switch_row(box, "Walk to the body", "Also goes back to bodies left behind when another enemy attacked. "
+                         "The addon turns on click-to-move and the Interact Key only for this.", self.cfg.loot_walk, flag("loot_walk"))
+        box = ui.card(page)
+        ui.label(box, "Always take", 11, bold=True).pack(fill="x")
+        self._switch_row(box, "Money", "", self.cfg.loot_money, flag("loot_money"))
+        self._switch_row(box, "Quest items", "", self.cfg.loot_quest, flag("loot_quest"))
+        box = ui.card(page)
+        ui.label(box, "Take every item of these qualities", 11, bold=True).pack(fill="x", pady=(0, ui.px(4)))
+        grid = tk.Frame(box, bg=ui.CARD)
+        grid.pack(fill="x")
+        for i, name in enumerate(QUALITIES):
+            grid.columnconfigure(i % 3, weight=1, uniform="quality")
+            cell = tk.Frame(grid, bg=ui.CARD)
+            cell.grid(row=i // 3, column=i % 3, sticky="ew", pady=ui.px(4))
+            switch = ui.Switch(cell, i in self.quality_draft, quality(i))
+            switch.pack(side="left", padx=(0, ui.px(8)))
+            word = ui.label(cell, name, 10, QUALITY_COLORS[i], True, cursor="hand2")
+            word.pack(side="left")
+            word.bind("<Button-1>", lambda _, s=switch: s.press())
+        box = ui.card(page)
+        ui.label(box, "Also take these items", 11, bold=True).pack(fill="x")
+        ui.label(box, "One per line, whatever the quality. Write the exact name, or contains:cloth for every item "
+                      "with cloth in its name.", 9, ui.MUTED, wrap=540).pack(fill="x", pady=(0, ui.px(6)))
+        holder = tk.Frame(box, bg=ui.CARD)
+        holder.pack(fill="x")
+        bar = tk.Scrollbar(holder)
+        bar.pack(side="right", fill="y")
+        self.items = tk.Text(holder, height=8, font=(ui.FONT, 10), bg=ui.BG, fg=ui.TEXT, insertbackground=ui.TEXT,
+                             bd=0, highlightthickness=1, highlightbackground=ui.LINE, highlightcolor=ui.PURPLE,
+                             padx=ui.px(8), pady=ui.px(6), yscrollcommand=bar.set)
+        self.items.insert("1.0", "\n".join(self.cfg.loot_items))
+        self.items.pack(side="left", fill="x", expand=True)
+        self.items.edit_modified(False)
+        self.items.bind("<<Modified>>", lambda _: self.items.edit_modified() and self._loot_changed())
+        bar.configure(command=self.items.yview)
+        ui.Button(box, "Add useful bags, cloth and materials", self.add_useful_items).pack(
+            anchor="w", pady=(ui.px(8), 0))
+        self.loot_message = ui.label(page, "", 10, ui.MUTED, wrap=560)
+        self.loot_message.pack(fill="x")
+        self.loot_button = ui.Button(page, "Save loot rules", self.save_loot, ui.LINE, 11, 42)
+        self.loot_button.pack(anchor="w", pady=(ui.px(6), ui.px(16)))
+
+    def _build_settings(self, page) -> None:
+        ui.label(page, "Settings", 15, bold=True).pack(fill="x")
+        ui.label(page, "Changes are saved and used right away.", 10, ui.MUTED).pack(fill="x", pady=(0, ui.px(10)))
+        box = ui.card(page)
+        ui.label(box, "When to act", 11, bold=True).pack(fill="x")
+        for name, title, sentence in SLIDERS:
+            self._slider(box, name, title, sentence)
+        box = ui.card(page)
+        ui.label(box, "Fighting", 11, bold=True).pack(fill="x")
+        self._switch_row(box, "Shield before every pull", "Uses more mana, but protects your casts.",
+                         self.cfg.shield_every_pull, lambda on: self._save(shield_every_pull=on))
+        self._switch_row(box, "Keep the shield up in fights",
+                         "Casts it again as soon as Weakened Soul is gone, so hits do not cut Mind Flay short. "
+                         "Not when saving mana or finishing with the wand.",
+                         self.cfg.shield_in_fight, lambda on: self._save(shield_in_fight=on))
+        self._switch_row(box, "I have the Improved Shadow Word: Pain talent",
+                         "Then the spell lasts 24 seconds instead of 18.",
+                         self.cfg.pain_duration_s >= 24, lambda on: self._save(pain_duration_s=24.0 if on else 18.0))
+        self._switch_row(box, "Keep playing while I use another window",
+                         "Experimental. WoW must stay visible, and PriestBot does not walk. Applies from the next start.",
+                         self.cfg.input_mode == "background",
+                         lambda on: self._save(input_mode="background" if on else "foreground"))
+        self._switch_row(box, "Fear when several enemies attack",
+                         "Casts Psychic Scream when two or more are on you and your health is below 65%.",
+                         self.cfg.scream, lambda on: self._save(scream=on))
+        self._switch_row(box, "Keep the Well Fed buff", "Eats your food between fights when the buff is missing. "
+                         "Needs a food that gives it.", self.cfg.stat_food, lambda on: self._save(stat_food=on))
+        box = ui.card(page)
+        ui.label(box, "Discord alert", 11, bold=True).pack(fill="x")
+        self._switch_row(box, "Tell me on Discord when I die", "Sent only while PriestBot is playing for you.",
+                         self.cfg.discord_alerts, lambda on: self._save(discord_alerts=on))
+        ui.label(box, "Webhook link. In Discord: channel settings, Integrations, Webhooks, Copy Webhook URL. "
+                      "Keep it private, like a password.", 9, ui.MUTED, wrap=540).pack(fill="x", pady=(ui.px(4), 0))
+        self.webhook = tk.StringVar(value=self.cfg.discord_webhook)
+        tk.Entry(box, textvariable=self.webhook, show="•", font=(ui.FONT, 10), bg=ui.BG, fg=ui.TEXT, bd=0,
+                 insertbackground=ui.TEXT, highlightthickness=1, highlightbackground=ui.LINE,
+                 highlightcolor=ui.PURPLE).pack(fill="x", ipady=ui.px(6), pady=ui.px(6))
+        self.webhook.trace_add("write", lambda *_: self._webhook_changed())
+        row = tk.Frame(box, bg=ui.CARD)
+        row.pack(fill="x")
+        ui.Button(row, "Send a test message", self.test_discord).pack(side="left")
+        self.discord_message = ui.label(row, "", 9, ui.MUTED, wrap=360)
+        self.discord_message.pack(side="left", padx=ui.px(10))
+
+    def _slider(self, page, name, title, sentence) -> None:
+        row = tk.Frame(page, bg=ui.CARD)
+        row.pack(fill="x", pady=(ui.px(8), 0))
+        ui.label(row, title, 10, bold=True).pack(fill="x")
+        ui.label(row, sentence, 9, ui.MUTED, wrap=540).pack(fill="x")
+        line = tk.Frame(row, bg=ui.CARD)
+        line.pack(fill="x")
+        shown = ui.label(line, f"{getattr(self.cfg, name):.0%}", 11, bold=True, width=5)
+        shown.pack(side="right")
+
+        def moved(value):
+            shown.configure(text=f"{int(float(value))}%")
+            self._save(**{name: int(float(value)) / 100})
+        scale = tk.Scale(line, from_=0, to=95, resolution=5, orient="horizontal", showvalue=False, bg=ui.PURPLE,
+                         activebackground=ui.lighter(ui.PURPLE), troughcolor=ui.LINE, bd=0, relief="flat",
+                         highlightthickness=ui.px(2), highlightbackground=ui.CARD, highlightcolor=ui.TEXT,
+                         sliderrelief="flat", sliderlength=ui.px(22), width=ui.px(12), cursor="hand2")
+        scale.set(round(getattr(self.cfg, name) * 100))
+        scale.configure(command=moved)
+        scale.pack(side="left", fill="x", expand=True, padx=(0, ui.px(10)))
+
+    def _build_help(self, page) -> None:
+        ui.label(page, "How to use PriestBot", 15, bold=True).pack(fill="x", pady=(0, ui.px(10)))
+        box = ui.card(page)
+        for i, text in enumerate((
+                "Open WoW and log in to your priest.",
+                "Double-click the PriestBot icon on your desktop.",
+                "On the Play screen, follow the checklist until every line has a green tick.",
+                "Choose Practice to watch what it would do, or Play for me to let it fight.",
+                "Press Start, or F8 inside the game. Press F9 to stop at any time.",
+                "In the game, F7 shows a small overlay with all controls, F6 records a route and Shift+F6 "
+                "switches patrol on or off."), 1):
+            ui.label(box, f"{i}.  {text}", 10, wrap=540).pack(fill="x", pady=ui.px(2))
+        for title, detail, button, command in (
+                ("Update PriestBot", "Choose the new PriestBot ZIP. Do not unpack it. Your settings are kept.",
+                 "Update from ZIP", self.update_from_zip),
+                ("WoW addon", "PriestBridge is the only addon you need. It shows PriestBot your health, mana and "
+                              "cooldowns. Install it again if the checklist says so.",
+                 "Install addon", self.install_addon),
+                ("WoW is in another folder", "Choose the Interface/AddOns folder inside your WoW folder.",
+                 "Choose folder", self.change_addon_folder),
+                ("Desktop icon is missing", "Puts the PriestBot icon back on your desktop.",
+                 "Create icon", self.recreate_shortcut),
+                ("Something went wrong", "The log file has the details of every run.",
+                 "Open log file", self.open_log)):
+            box = ui.card(page)
+            ui.Button(box, button, command, width=140).pack(side="right", padx=(ui.px(12), 0))
+            words = tk.Frame(box, bg=ui.CARD)
+            words.pack(side="left", fill="x", expand=True)
+            ui.label(words, title, 10, bold=True).pack(fill="x")
+            ui.label(words, detail, 9, ui.MUTED, wrap=380).pack(fill="x")
+
+    def _windows_icon(self) -> None:
+        try:
+            from .icon_asset import create_priest_icon
+            self.root.iconbitmap(str(create_priest_icon(ROOT_DIR)))
+        except (OSError, ImportError, tk.TclError):
+            pass  # cosmetic only
+
+    def _wheel(self, event) -> None:
+        page = self.screens[self.screen]
+        if isinstance(page, ui.Scrolling) and event.widget is not self.items:
+            page.wheel(event)
+
+    # ------------------------------------------------------------------ status
+    def _say(self, status: str, hint: str = "", color: str = ui.CARD) -> None:
+        for widget in (self.banner, self.status, self.hint):
+            widget.configure(bg=color)
+        self.status.configure(text=status)
+        self.hint.configure(text=hint, fg=ui.MUTED if color == ui.CARD else ui.TEXT)
+
+    def _steps(self):
+        return steps(self.setup, self.cfg)
+
+    def _refresh(self) -> None:
+        """Redraw everything that depends on the setup, while the bot is idle."""
+        items = self._steps()
+        if items != self.shown_steps:
+            self.shown_steps = items
+            self._draw_checklist(items)
+        self._show_keys()
+        if self.running:
+            return
+        live, todo = self.mode.get() == "live", next_step(items)
+        self.start_button.set("Start playing" if live else "Start practice",
+                              ui.LINE if todo else ui.GREEN if live else ui.PURPLE)
+        if self.outcome:
+            self._say(self.outcome, "Press Start to go again.")
+        elif todo:
+            self._say("Next: " + todo.title, todo.detail)
+        elif self.setup.keys is None:
+            self._say("Reading your action bars", "This takes a few seconds.")
+        else:
+            self._say("Ready to play" if live else "Ready to practice",
+                      "Press Start. PriestBot switches to WoW for you.")
+
+    def _draw_checklist(self, items) -> None:
+        for child in self.checklist.winfo_children():
+            child.destroy()
+        for step in items:
+            row = tk.Frame(self.checklist, bg=ui.CARD)
+            row.pack(fill="x", pady=ui.px(3))
+            icon, color = ICONS.get(step.state, ("○", ui.MUTED))
+            ui.label(row, icon, 12, color, True, width=2).pack(side="left", anchor="n")
+            if step.button:
+                ui.Button(row, step.button, getattr(self, step.command), ui.PURPLE).pack(side="right")
+            words = tk.Frame(row, bg=ui.CARD)
+            words.pack(side="left", fill="x", expand=True)
+            ui.label(words, step.title, 10, bold=True).pack(fill="x")
+            if step.detail:
+                ui.label(words, step.detail, 9, ui.MUTED, wrap=380).pack(fill="x")
+
+    def _show_state(self, s: State | None) -> None:
+        self.meters["Health"].set(s and s.hp)
+        self.meters["Mana"].set(s and s.mana)
+        self.meters["Target"].set(s.target_hp if s and s.target_exists else None)
+
+    # --------------------------------------------------------------------- log
+    def log(self, text: str) -> None:
+        now, text = time.strftime("%H:%M:%S"), text.replace("\n", " ")
+        area = self.log_area
+        area.configure(state="normal")
+        if text == self.last_line:
+            self.repeats += 1
+            area.delete("end-2l", "end-1l")
+            shown = f"{text}  (×{self.repeats})"
+        else:
+            self.last_line, self.repeats, shown = text, 1, text
+        area.insert("end", f"{now[:5]}  {shown}\n")
+        area.delete("1.0", "end-300l")
+        area.see("end")
+        area.configure(state="disabled")
+        try:
+            with LOG_PATH.open("a", encoding="utf-8") as f:
+                f.write(f"{now} {text}\n")
+        except OSError:
+            pass
+
+    def open_log(self) -> None:
+        if WINDOWS and LOG_PATH.exists():
+            os.startfile(str(LOG_PATH))
+        else:
+            messagebox.showinfo("Log file", f"The log file is here:\n{LOG_PATH}", parent=self.root)
+
+    # ---------------------------------------------------------------- settings
+    def _save(self, **changes) -> None:
+        for name, value in changes.items():
+            setattr(self.cfg, name, value)
+        try:
+            self.cfg.save()
+        except OSError as exc:
+            self.log(f"Your settings could not be saved: {exc}")
+
+    def _use_spell(self, action: str, on: bool) -> None:
+        others = [a for a in self.cfg.disabled if a != action]
+        self._save(disabled=others if on else [*others, action])
+        self._refresh()
+
+    def _current_keys(self) -> dict[str, str]:
+        return {**(self.keys or {}), **self.cfg.keys}
+
+    def _show_keys(self) -> None:
+        keys = self._current_keys()
+        for action, button in self.key_buttons.items():
+            if action == self.capturing:
+                button.set("Press a key...", ui.PURPLE)
+            elif action in keys:
+                button.set(keys[action].upper(), ui.LINE)
+            else:
+                button.set("No key" if self.keys is not None else "Set a key", ui.LINE)
+            typed = action in self.cfg.keys
+            if typed != bool(self.auto_buttons[action].winfo_manager()):
+                if typed:
+                    self.auto_buttons[action].pack(side="right", padx=(0, ui.px(4)))
+                else:
+                    self.auto_buttons[action].pack_forget()
+        if self.capturing:
+            self.spells_hint.configure(text=f"Press the key you use in WoW for {ACTION_LABELS[self.capturing]}. "
+                                            "Esc cancels.", fg=ui.TEXT)
+        else:
+            self.spells_hint.configure(text="Keys are read from your WoW action bars by themselves. Click a key only "
+                                            "if it is wrong. Turn a switch off to never use that spell.", fg=ui.MUTED)
+
+    def _capture(self, action: str) -> None:
+        self.capturing = None if self.capturing == action else action
+        self.root.focus_set()  # so that Space or Enter does not press a button
+        self._show_keys()
+
+    def _end_capture(self) -> None:
+        if getattr(self, "capturing", None):
+            self.capturing = None
+            self._show_keys()
+
+    def _captured(self, event) -> str | None:
+        if not self.capturing:
+            return None
+        action = self.capturing
+        if event.keysym == "Escape":
+            self._end_capture()
+            return "break"
+        try:
+            key = binding_from_event(event.keysym, event.keycode, event.state, WINDOWS)
+        except ValueError:
+            self.spells_hint.configure(text="PriestBot cannot use that key. Try another one, or Esc to cancel.",
+                                       fg=ui.AMBER)
+            return "break"
+        if key:
+            self._try_key(action, key)
+        return "break"
+
+    def _try_key(self, action: str, key: str) -> None:
+        taken = next((a for a, k in self._current_keys().items() if k == key and a != action), None)
+        if taken:
+            self.spells_hint.configure(text=f"{key.upper()} is already used for {ACTION_LABELS[taken]}. "
+                                            "Try another one, or Esc to cancel.", fg=ui.AMBER)
+        else:
+            self.set_key(action, key)
+
+    def set_key(self, action: str, key: str | None) -> None:
+        """Use this key, or with None the one found on the action bars."""
+        self.capturing = None
+        # Changed in place, because a running bot shares this dictionary.
+        if key is None:
+            self.cfg.keys.pop(action, None)
+        else:
+            self.cfg.keys[action] = normalize_binding(key)
+        self._save()
+        self._refresh()
+
+    # ------------------------------------------------------------------ moving
+    def _change_moving(self, **changes) -> None:
+        self._save(**changes)
+        self._refresh()
+
+    def toggle_patrol(self) -> None:
+        on = not self.cfg.patrol
+        if on and not patrol.usable(self.cfg.route):
+            self._describe_route("Record a route first, with F6.")
+            return
+        # Patrol is walking, so it needs that switch too.
+        self._change_moving(patrol=on, walk=self.cfg.walk or on)
+        self.walk_switch.set(self.cfg.walk)
+        self.patrol_switch.set(on)
+        self._notify(("Patrol is on." if self.running else "Patrol is on. F8 starts PriestBot.") if on
+                     else "Patrol is off.")
+
+    def toggle_recording(self) -> None:
+        if self.recorder:
+            recorder, self.recorder = self.recorder, None
+            try:
+                self._save(route=recorder.finish())
+                self._describe_route()
+                self._notify(self.route_message["text"] + ("" if self.cfg.patrol else " Shift+F6 turns patrol on."))
+            except ValueError as exc:
+                self._describe_route(str(exc))
+        elif self.running:
+            self._describe_route("Stop PriestBot first.")
+        elif self.setup.problem:
+            self._describe_route("PriestBot cannot see the addon yet. Follow the checklist on the Play screen.")
+        else:
+            self.recorder = patrol.Recorder()
+            self._describe_route()
+        self._refresh()
+
+    def _record(self, state: State | None) -> None:
+        """Add the current position while recording. Called for every reading."""
+        if self.recorder and state and state.pose:
+            try:
+                self.recorder.add(state.pose)
+                self._describe_route()
+            except ValueError as exc:
+                self.recorder = None
+                self._describe_route(f"Recording stopped. {exc}")
+
+    def delete_route(self) -> None:
+        if self.running:
+            self._describe_route("Stop PriestBot first.")
+            return
+        if not self.cfg.route or messagebox.askyesno("Delete route", "Delete your patrol route?", parent=self.root):
+            self.recorder = None
+            self._save(route={})
+            self._describe_route()
+            self._refresh()
+
+    def _describe_route(self, problem: str = "") -> None:
+        route = self.recorder.route if self.recorder else self.cfg.route
+        yards = f"{patrol.length(route):.0f} yards"
+        if problem:
+            text = problem
+            self._notify(problem)
+        elif self.recorder:
+            text = f"Recording: {yards}. Press F6 when you are at the end."
+        elif route:
+            text = f"Saved: {yards}."
+        else:
+            text = "No route yet."
+        self.route_message.configure(text=text, fg=ui.AMBER if problem or self.recorder else ui.MUTED)
+        self.record_button.set("Finish recording" if self.recorder else "Record a new route" if route
+                               else "Start recording", ui.RED if self.recorder else ui.PURPLE)
+        self._draw_route()
+
+    # ----------------------------------------------------------------- overlay
+    def _notify(self, text: str) -> None:
+        """An answer for the player, who may only see the overlay."""
+        self.notice, self.notice_until = text, time.monotonic() + NOTICE_S
+
+    def toggle_overlay(self) -> None:
+        self._show_overlay(not self.cfg.overlay)
+
+    def _show_overlay(self, on: bool) -> None:
+        if on != self.cfg.overlay:
+            self._save(overlay=on)
+        self._update_overlay()
+        self.overlay.show(on)
+
+    def switch_mode(self) -> None:
+        if self.running:
+            self._notify("Stop PriestBot first.")
+        else:
+            self.mode.set("practice" if self.mode.get() == "live" else "live")
+
+    def _update_overlay(self) -> None:
+        self.overlay_button.set(f"{'Hide' if self.cfg.overlay else 'Show'} overlay in WoW   F7")
+        title, hint, color = self.status["text"], self.hint["text"], ui.TEXT
+        if time.monotonic() < self.notice_until:
+            title, hint, color = self.notice, "", ui.AMBER
+        elif self.recorder:
+            title, hint, color = self.route_message["text"], "", ui.AMBER
+        button = self.start_button
+        self.overlay.update(title, hint, color, (button.text, button.color), self.mode.get(), self.running,
+                            self.recorder is not None, self.cfg.patrol)
+
+    def _hotkey(self, name: str) -> None:
+        """A key pressed anywhere in Windows. All but F8 count only in WoW or here."""
+        if name == "toggle":
+            self.toggle(from_game=True)
+        elif not self._in_front():
+            return
+        elif name == "overlay":
+            self.toggle_overlay()
+        else:
+            self._show_overlay(True)  # so that the answer can be seen in the game
+            {"record": self.toggle_recording, "patrol": self.toggle_patrol}[name]()
+
+    def _in_front(self) -> bool:
+        if not WINDOWS or self.root.focus_get() is not None:
+            return True
+        from .input_control import game_has_focus
+        return game_has_focus(self.cfg.allowed_processes)
+
+    def _draw_route(self) -> None:
+        canvas = self.route_map
+        canvas.delete("all")
+        points = (self.recorder.route if self.recorder else self.cfg.route).get("points") or []
+        if len(points) < 2:
+            return
+        # In WoW x grows to the north and y to the west, so this map has north at the top.
+        across, up = [-p[1] for p in points], [-p[0] for p in points]
+        width, height, edge = canvas.winfo_width(), canvas.winfo_height(), ui.px(16)
+        scale = min((width - 2 * edge) / max(1, max(across) - min(across)),
+                    (height - 2 * edge) / max(1, max(up) - min(up)))
+        left = (width - scale * (max(across) - min(across))) / 2
+        top = (height - scale * (max(up) - min(up))) / 2
+        line = [(left + (x - min(across)) * scale, top + (y - min(up)) * scale) for x, y in zip(across, up)]
+        canvas.create_line(line, fill=ui.PURPLE, width=ui.px(3), joinstyle="round")
+        for (x, y), color in ((line[0], ui.BRIGHT_GREEN), (line[-1], ui.AMBER)):
+            r = ui.px(5)
+            canvas.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="")
+
+    def _loot_changed(self) -> None:
+        self.items.edit_modified(False)
+        self.loot_button.set("Save loot rules", ui.GREEN)
+        self.loot_message.configure(text="You have unsaved changes.", fg=ui.AMBER)
+
+    def add_useful_items(self) -> None:
+        lines = self.items.get("1.0", "end").strip().splitlines()
+        have = {line.strip().lower() for line in lines}
+        new = [name for name in USEFUL_ITEMS if name.lower() not in have]
+        if new:
+            self.items.delete("1.0", "end")
+            self.items.insert("1.0", "\n".join([*lines, *new]))
+            self._loot_changed()
+        else:
+            self.loot_message.configure(text="They are already on your list.", fg=ui.TEXT)
+
+    def save_loot(self) -> None:
+        try:
+            items = parse_items(self.items.get("1.0", "end"))
+        except ValueError as exc:
+            self.loot_message.configure(text=str(exc), fg=ui.AMBER)
+            return
+        self._save(loot_quality=sorted(self.quality_draft), loot_items=items, **self.loot_draft)
+        self.loot_button.set("Save loot rules", ui.LINE)
+        if self.running:
+            text = "Saved. Stop PriestBot, then press Install addon on the Play screen to use the new rules."
+        elif self._installed(quiet=True):
+            text = "Saved. Now type /reload in the WoW chat to use the new rules."
+            self.install_addon()
+        else:
+            text = "Saved."
+        self.loot_message.configure(text=text, fg=ui.TEXT)
+
+    # ----------------------------------------------------------------- discord
+    def _webhook_changed(self) -> None:
+        url = self.webhook.get().strip()
+        good = not url or notify.valid_webhook(url)
+        self.discord_message.configure(text="" if good else "This is not a Discord webhook link yet.")
+        if good:
+            self._save(discord_webhook=url)
+
+    def test_discord(self) -> None:
+        if not notify.valid_webhook(self.webhook.get()):
+            self.discord_message.configure(text="Paste your webhook link first.")
+            return
+        self.discord_message.configure(text="Sending...")
+        notify.send_in_background(self.webhook.get(), "PriestBot test: death alerts work.",
+                                  lambda result: self.events.put(("discord", result)))
+
+    def _died(self) -> None:
+        if self.cfg.discord_alerts and self.cfg.discord_webhook:
+            notify.send_in_background(self.cfg.discord_webhook, "Your priest died. PriestBot has stopped.",
+                                      lambda result: self.events.put(("log", result)))
+
+    # --------------------------------------------------------------- start/stop
+    @property
+    def running(self) -> bool:
+        return self.worker is not None
+
+    def toggle(self, from_game: bool = False) -> None:
+        if self.running:
+            self.stop.set()
+            return
+        if self.recorder:
+            self._describe_route("Finish recording first, with F6.")
+            return
+        self.show("Play")
+        s, todo = self.setup, next_step(self._steps())
+        # Our own window may be covering the addon's strip, so an unreadable strip
+        # does not block the start. WoW comes to the front and the bot looks again.
+        if todo and not (s.problem and s.game_open and s.addon_current):
+            self.outcome = ""
+            self._refresh()
+            self._say("First: " + todo.title, todo.detail, "#7a4d0b")
+            return
+        live = self.mode.get() == "live"
+        if live and self.listener is None:
+            self._say("PriestBot cannot play right now", "The F9 stop key is not working. Restart PriestBot.", "#7a4d0b")
+            return
+        if not from_game:
+            self._show_game()
+        self.outcome, self.live = "", live
+        found = dict(self.watcher.keys.found) if self.watcher else None
+        # Each run owns its stop flag, so an old run can never be revived.
+        self.stop = threading.Event()
+        self.worker = threading.Thread(target=self._work, args=(self.stop, live, found), daemon=True)
+        self.worker.start()
+        self.start_button.set("Stop", ui.RED)
+        self._say("Starting", "", "#17603a" if live else "#4a2f86")
+        self.log("Started, playing for you" if live else "Started in practice, no keys are pressed")
+
+    def _show_game(self) -> None:
+        if WINDOWS:
+            from .background_input import WindowsMessages, choose_game_window
+            try:
+                api = WindowsMessages()
+                api.bring_to_front(choose_game_window(self.cfg.allowed_processes, api).hwnd)
+            except (OSError, RuntimeError) as exc:
+                self.log(f"Click on the WoW window yourself: {exc}")
+
+    def _work(self, stop: threading.Event, live: bool, found) -> None:
+        emit = lambda kind, value: self.events.put((kind, value))
+        try:
+            from mss import mss
+            from .protocol import ScreenReader
+            focused, send = self._keyboard(stop)
+            with mss() as sct:
+                motor = None
+                if self.cfg.input_mode == "foreground":
+                    from .motor import Motor
+                    motor = Motor(self.cfg.allowed_processes, stop.is_set, sct)
+                Bot(self.cfg, ScreenReader(sct).read, send, focused, emit, live, stop, found=found, motor=motor).run()
+        except Exception as exc:  # report it in the window instead of dying silently
+            emit("log", f"Error: {exc!r}")
+            emit("status", f"Stopped: {exc}")
+        emit("done", None)
+
+    def _keyboard(self, stop: threading.Event):
+        """Return (focused, send) for the chosen input mode."""
+        allowed = self.cfg.allowed_processes
+        if self.cfg.input_mode == "background":
+            from .background_input import (WindowsMessages, choose_game_window, post_game_hold,
+                                           post_game_key, target_is_valid)
+            api = WindowsMessages()
+            window = choose_game_window(allowed, api)
+
+            def send(action, key):
+                if action == "turn":
+                    post_game_hold(key, window, allowed, seconds=TURN_S, api=api, cancelled=stop.is_set)
+                else:
+                    post_game_key(key, window, allowed, api=api, cancelled=stop.is_set)
+            return (lambda: target_is_valid(window, allowed, api)), send
+        from .input_control import game_has_focus, hold_game_key, press_game_key
+
+        def send(action, key):
+            if action == "turn":
+                hold_game_key(key, allowed, seconds=TURN_S, cancelled=stop.is_set)
+            else:
+                press_game_key(key, allowed)
+        return (lambda: game_has_focus(allowed)), send
+
+    def _start_hotkeys(self) -> None:
         try:
             from pynput import keyboard
-            self.listener = keyboard.Listener(on_press=self.hotkey, on_release=self.key_released)
-            self.listener.start()
-        except Exception as exc:
-            messagebox.showerror("Hotkeys unavailable", f"Install dependencies with setup_windows.bat.\n{exc}")
 
-    def _repair_shortcut_after_upgrade(self):
+            keys = HotkeyFilter(time.monotonic)
+
+            def on_press(key):
+                if key == keyboard.Key.f9:
+                    self.stop.set()  # directly, without waiting for the window
+                    return
+                hotkey = keys.pressed(getattr(key, "name", None) or "")
+                if hotkey in HOTKEYS:
+                    self.events.put(("hotkey", HOTKEYS[hotkey]))
+
+            def on_release(key):
+                keys.released(getattr(key, "name", None) or "")
+            listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+            listener.start()
+            self.listener = listener
+        except Exception as exc:
+            self.log(f"The keys F6 to F9 are not available: {exc}")
+
+    # ------------------------------------------------------- watching the setup
+    def start_watching(self) -> None:
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _game_open(self) -> bool:
+        from .background_input import WindowsMessages
+        allowed = {name.casefold() for name in self.cfg.allowed_processes}
+        return any(w.exe.casefold() in allowed for w in WindowsMessages().windows())
+
+    def _watch(self) -> None:
         try:
-            from .install_core import installed_dir, ensure_shortcut_icon_migrated
-            current = Path(__file__).resolve().parents[1]
-            if current.resolve() == installed_dir().resolve():
-                if ensure_shortcut_icon_migrated(current):
-                    self.log("Recreated desktop shortcut with the Classic Priest icon.")
+            from mss import mss
+            from .protocol import ScreenReader
+            with mss() as sct:
+                self.watcher = Watcher(self.cfg, ScreenReader(sct).read, self._game_open,
+                                       lambda: addon_is_current(ROOT_DIR), lambda: signature(self.cfg))
+                while not self.closed.is_set():
+                    wait = .3
+                    if not self.running:
+                        wait = self.watcher.look()
+                        self.events.put(("setup", (self.watcher.setup, self.watcher.state)))
+                    self.closed.wait(wait)
         except Exception as exc:
-            self.log("Shortcut icon refresh failed: " + str(exc))
+            self.events.put(("log", f"The setup check stopped: {exc!r}"))
 
-    def build(self):
-        frame=ttk.Frame(self.root, padding=15)
-        frame.pack(fill="both",expand=True)
-        ttk.Label(frame, text="PriestBot — WoW private server",font=("Segoe UI",17,"bold")).pack(anchor="w")
-        ttk.Label(frame,text="F6: verify addon telemetry / F7: manual screenshot / F8: start or pause / F9: stop",
-                  font=("Segoe UI",10)).pack(anchor="w",pady=(2,13))
-        ttk.Label(frame,textvariable=self.state_text,wraplength=770,
-                  font=("Segoe UI",10,"bold")).pack(anchor="w",pady=4)
-        ttk.Label(frame,textvariable=self.values_text).pack(anchor="w",pady=3)
-        dashboard=ttk.LabelFrame(frame,text="Live decision dashboard",padding=8)
-        dashboard.pack(fill="x", pady=(5, 7))
-        for variable in (self.aura_text,self.target_text,self.decision_text):
-            ttk.Label(dashboard,textvariable=variable,wraplength=840).pack(anchor="w",pady=1)
-        row=ttk.Frame(frame);row.pack(fill="x",pady=9)
-        ttk.Button(row,text="Test addon (F6)",command=self.verify_addon).pack(side="left",padx=3)
-        ttk.Button(row,text="Manual calibration (F7)",command=self.capture).pack(side="left",padx=3)
-        ttk.Button(row,text="Start / Pause (F8)",command=self.toggle).pack(side="left",padx=3)
-        ttk.Button(row,text="PANIC STOP (F9)",command=self.panic).pack(side="left",padx=3)
-        ttk.Button(row,text="Configure spell keys",command=self.configure_keys).pack(side="left",padx=3)
-        ttk.Button(row,text="Show config.json",command=self.show_config).pack(side="left",padx=3)
-        updates = ttk.LabelFrame(frame, text="Installation & updates", padding=8)
-        updates.pack(fill="x", pady=(4, 5))
-        for label, callback in (
-            ("Update from ZIP...", self.update_from_zip),
-            ("Install / repair PriestBridge", self.reinstall_addon),
-            ("Change WoW AddOns folder", self.change_addon_folder),
-            ("Recreate desktop shortcut", self.recreate_shortcut),
-        ):
-            ttk.Button(updates, text=label, command=callback).pack(side="left", padx=(0, 6))
-        learn_row = ttk.LabelFrame(frame, text="Learning Mode (record / demonstrate / evaluate)", padding=8)
-        learn_row.pack(fill="x", pady=(5, 5))
-        for i, (label, value) in enumerate((("Record game telemetry/screenshots", self.learn_record),
-                                            ("Record manual movement corrections", self.learn_corrections),
-                                            ("Record mouse clicks, drags and wheel", self.learn_mouse),
-                                            ("Record all game-focused gameplay keys", self.learn_all_keys),
-                                            ("Auto-train candidates after sessions", self.learn_auto))):
-            ttk.Checkbutton(learn_row, text=label, variable=value, command=self.store_flags).grid(
-                row=i // 2, column=i % 2, sticky="w", padx=(0, 12), pady=2)
-        learn_buttons = ttk.Frame(frame)
-        learn_buttons.pack(fill="x", pady=(1, 4))
-        for label, callback in (("Start/stop demonstration", self.toggle_demonstration),
-                                ("Demonstration keys", self.configure_demo_keys),
-                                ("Pause / resume input logging", self.pause_demo_input),
-                                ("Train candidate now", self.train_now),
-                                ("Evaluation dashboard", self.view_evaluation),
-                                ("Data coverage", self.view_coverage),
-                                ("Approve advisory", self.approve_advisory),
-                                ("Open learning data", self.open_learning_data)):
-            ttk.Button(learn_buttons,text=label,command=callback).pack(side="left", padx=(0, 6))
-        vision_buttons=ttk.Frame(frame); vision_buttons.pack(fill="x",pady=(0,4))
-        for label, callback in (("Train temporal vision", self.train_temporal),
-                                ("Vision evaluation / coverage", self.view_vision)):
-            ttk.Button(vision_buttons,text=label,command=callback).pack(side="left",padx=(0,8))
-        ttk.Label(vision_buttons,text="3-frame RGB + simultaneous keys/mouse; GPU optional; candidate-only").pack(side="left")
-        ttk.Button(learn_row, text="Action semantics — bindings and confirmed uses",
-                   command=self.view_semantics).grid(row=3, column=0, columnspan=2,
-                                                      sticky="w", pady=(6,0))
-        ttk.Button(learn_row, text="Farming demonstrations — targets / spells / loot",
-                   command=self.view_farming).grid(row=4, column=0, columnspan=2,
-                                                     sticky="w", pady=(4,0))
-        options=ttk.Frame(frame); options.pack(fill="x",pady=(10,0))
-        ttk.Label(options,text="Main damage spell:").pack(side="left",padx=(0,8))
-        mode=ttk.Combobox(options,textvariable=self.damage_mode,values=["smite", "wand", "mind_blast_wand", "melee"],
-                          state="readonly",width=19)
-        mode.pack(side="left")
-        mode.bind("<<ComboboxSelected>>",lambda _: self.store_flags())
-        ttk.Label(options,text="Mind Blast opener: Mind Blast → Pain → Shoot (wand)").pack(side="left",padx=(14,0))
-        flags=ttk.Frame(frame); flags.pack(fill="x",pady=4)
-        for label,var in (("Shield",self.shield),("Shadow Word: Pain",self.pain),
-                          ("Lesser Heal",self.heal),("Melee when OOM",self.melee_oom)):
-            ttk.Checkbutton(flags,text=label,variable=var,command=self.store_flags).pack(side="left",padx=(0,14))
-        ttk.Checkbutton(frame, text="Experimental movement: short W steps for range errors; right turns for facing errors (OFF by default)",
-                        variable=self.movement, command=self.store_flags).pack(anchor="w", pady=3)
-        ttk.Checkbutton(frame,text="Enable real key presses (UNSAFE until bar detection is calibrated)",
-                        variable=self.live,command=self.store_flags).pack(anchor="w",pady=7)
-        ttk.Checkbutton(frame,text="Allow drinking when mana is low (requires drink macro on key 5)",
-                        variable=self.drink,command=self.store_flags).pack(anchor="w",pady=3)
-        source_row = ttk.Frame(frame); source_row.pack(fill="x", pady=(8, 4))
-        ttk.Label(source_row, text="Telemetry source:").pack(side="left", padx=(0, 8))
-        source = ttk.Combobox(source_row, textvariable=self.telemetry_source,
-                              values=["manual", "addon"], state="readonly", width=12)
-        source.pack(side="left")
-        source.bind("<<ComboboxSelected>>", lambda _: self.store_flags())
-        ttk.Label(source_row, text="addon = fixed screen telemetry; keep game visible").pack(side="left", padx=(10, 0))
-        input_row=ttk.Frame(frame); input_row.pack(fill="x", pady=(4, 6))
-        ttk.Label(input_row, text="Input method:").pack(side="left",padx=(0,8))
-        input_combo = ttk.Combobox(input_row,textvariable=self.input_mode,
-                                   values=["foreground", "background"],state="readonly",width=16)
-        input_combo.pack(side="left")
-        input_combo.bind("<<ComboboxSelected>>",lambda _:self.store_flags())
-        ttk.Label(input_row,text="background = experimental PostMessage to visible WoW; no focus stealing").pack(side="left",padx=10)
-        ttk.Button(input_row,text="Test background Tab (5s)",command=self.test_background_tab).pack(side="right",padx=5)
-        row2=ttk.Frame(frame);row2.pack(fill="x",pady=8)
-        ttk.Label(row2,text="Allowed game .exe names:").pack(side="left")
-        ttk.Entry(row2,textvariable=self.processes,width=65).pack(side="left",padx=7,fill="x",expand=True)
-        ttk.Button(row2,text="Save",command=self.store_flags).pack(side="left")
-        ttk.Label(frame,textvariable=self.calibration_text,wraplength=770).pack(anchor="w",pady=5)
-        ttk.Separator(frame).pack(fill="x",pady=8)
-        ttk.Label(frame,text="Activity log",font=("Segoe UI",10,"bold")).pack(anchor="w")
-        self.log_area=tk.Text(frame,height=15,width=100,state="disabled",font=("Consolas",9))
-        self.log_area.pack(fill="both",expand=True)
-        self.log("Starts in DRY RUN mode: displays intended actions but never sends keys.")
-        self.log("For addon telemetry, copy addons/PriestBridge to the game's Interface/AddOns folder, /reload, and select 'addon'.")
-        self.log("Use F6 while WoW is visible to verify spell success, target and aura signals before running.")
-        self.log("Set your spell/action bindings with Configure spell keys (default: 2=Heal, 3=Pain, 7=Wand, 8=Mind Blast).")
-        self.log("Updates keep config.json and .venv; use Update from ZIP after the first permanent install.")
-        self.log("Background input is experimental. Use Test background Tab while a browser is focused; queued ≠ acted on.")
-        self.log("Learning Mode records game-only screenshots while WoW has focus and telemetry decisions; no browser captures.")
-        self.log("Demonstration: pause bot, record all game-focused keys/mouse; chat guarded, manual privacy pause for text boxes.")
-        self.log("Learning models are advisory only. No trained model controls movement or spells in this release.")
-        self.log("v0.23: Training examples now include target selection, spell events and looting evidence (new PriestBridge addon required).")
-        self.log("PyTorch is optional for the CNN. See README for installing it in your permanent .venv.")
+    def _poll(self) -> None:
+        setup = latest = None
+        try:
+            while True:
+                kind, value = self.events.get_nowait()
+                if kind == "log":
+                    self.log(value)
+                elif kind == "status":
+                    self._show_status(value)
+                elif kind == "state":
+                    latest, self.keys = value
+                elif kind == "setup":
+                    setup = value
+                elif kind == "hotkey":
+                    self._hotkey(value)
+                elif kind == "died":
+                    self._died()
+                elif kind == "discord":
+                    self.discord_message.configure(text=value)
+                elif kind == "done":
+                    self._finished()
+        except queue.Empty:
+            pass
+        if latest is not None and self.running:
+            self._show_state(latest)
+        if setup is not None and not self.running:
+            self.setup, state = setup
+            self._record(state)
+            if self.setup.keys is not None:
+                self.keys = self.setup.keys
+            self._show_state(state)
+            self._refresh()
+        self._update_overlay()
+        self.root.after(100, self._poll)
 
-    def _is_permanent_install(self):
-        from .install_core import installed_dir, SETTINGS_FILENAME
-        root_dir = Path(__file__).resolve().parents[1]
-        return root_dir.resolve() == installed_dir().resolve() and (root_dir / SETTINGS_FILENAME).is_file()
+    def _show_status(self, text: str) -> None:
+        if text.startswith("Stopped"):
+            self.outcome = text
+        elif text.startswith("Paused: "):
+            reason = text.removeprefix("Paused: ")
+            self._say("Paused", reason[0].upper() + reason[1:].rstrip(".") + ".", "#7a4d0b")
+        else:
+            spell = next((name for name in ACTION_LABELS.values() if text.startswith(name + ": ")), None)
+            reason = text[len(spell) + 2:] if spell else ""
+            title = (spell if self.live else f"Would press {spell}") if spell else text
+            self._say(title, reason, "#17603a" if self.live else "#4a2f86")
 
-    def show_last_update_status(self):
+    def _finished(self) -> None:
+        self.worker = None
+        self.outcome = self.outcome or "Stopped"
+        self.log("Stopped")
+        self._refresh()
+        if WINDOWS:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+
+    # ------------------------------------------------------- install and update
+    def _installed(self, quiet: bool = False) -> bool:
+        from .install_core import SETTINGS_FILENAME, installed_dir
+        if ROOT_DIR == installed_dir().resolve() and (ROOT_DIR / SETTINGS_FILENAME).is_file():
+            return True
+        if not quiet:
+            messagebox.showinfo("Install PriestBot first", "Double-click install_windows.bat once, then open "
+                                "PriestBot from the icon on your desktop.", parent=self.root)
+        return False
+
+    def _show_update_result(self) -> None:
         from .install_core import STATUS_FILENAME
-        path = Path(__file__).resolve().parents[1] / STATUS_FILENAME
+        path = ROOT_DIR / STATUS_FILENAME
         if path.is_file():
             try:
-                report = json.loads(path.read_text(encoding="utf-8"))
-                self.log(report.get("message", "Update finished"))
-                self.state_text.set(report.get("message", "Update finished"))
-                path.unlink(missing_ok=True)
-            except Exception as exc:
-                self.log("Update status could not be read: " + str(exc))
+                self.log(json.loads(path.read_text(encoding="utf-8"))["message"])
+                path.unlink()
+            except (OSError, ValueError, KeyError) as exc:
+                self.log(f"Update result could not be read: {exc}")
 
-    def update_from_zip(self):
+    def _paused(self) -> bool:
         if self.running:
-            messagebox.showwarning("Pause first", "Pause and let the worker stop before updating.", parent=self.root)
+            messagebox.showwarning("Stop first", "Press Stop on the Play screen first.", parent=self.root)
+        return not self.running
+
+    def update_from_zip(self) -> None:
+        if not self._paused() or not self._installed():
             return
-        if not self._is_permanent_install():
-            messagebox.showinfo("First install required",
-                "Install PriestBot with install_windows.bat once, then use ZIP updates. "
-                "Later updates will work from this button.", parent=self.root)
-            return
-        path = filedialog.askopenfilename(title="Choose a PriestBot update ZIP",
-                        filetypes=[("PriestBot ZIP releases", "*.zip")], parent=self.root)
+        path = filedialog.askopenfilename(title="Choose a PriestBot ZIP",
+                                          filetypes=[("PriestBot ZIP", "*.zip")], parent=self.root)
         if not path:
             return
         from .install_core import inspect_zip
         try:
             version, _ = inspect_zip(Path(path))
         except Exception as exc:
-            messagebox.showerror("Invalid release", f"The selected ZIP cannot be installed:\n{exc}", parent=self.root)
+            messagebox.showerror("This ZIP cannot be installed", str(exc), parent=self.root)
             return
-        if not messagebox.askyesno("Update PriestBot",
-            f"Install PriestBot v{version} from this local ZIP?\n\n"
-            "Your config.json, spell keys, virtual environment and desktop shortcut will be retained. "
-            "The game addon will also be updated (Windows may request administrator approval).\n\n"
-            "The bot will close and reopen after the update.", parent=self.root):
+        if not messagebox.askyesno("Update PriestBot", f"Install version {version}? PriestBot will restart.",
+                                   parent=self.root):
             return
-        self.cfg.save()
-        from .install_core import installed_dir
-        import subprocess
-        args = [sys.executable, str(installed_dir() / "updater_runner.py"),
-                "--zip", path, "--install-dir", str(installed_dir()),
-                "--parent-pid", str(os.getpid())]
-        try:
-            subprocess.Popen(args, cwd=str(installed_dir()),
-                  creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
-        except Exception as exc:
-            messagebox.showerror("Cannot start update", str(exc), parent=self.root)
-            return
-        self.log(f"Starting upgrade to v{version}; closing bot...")
+        subprocess.Popen([sys.executable, str(ROOT_DIR / "updater_runner.py"), "--zip", path,
+                          "--install-dir", str(ROOT_DIR), "--parent-pid", str(os.getpid())],
+                         cwd=str(ROOT_DIR), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         self.close()
 
-    def reinstall_addon(self):
-        if self.running:
-            messagebox.showwarning("Pause first", "Pause the bot before replacing its WoW addon.", parent=self.root)
+    def install_addon(self) -> None:
+        if not self._paused() or not self._installed():
             return
-        if not self._is_permanent_install():
-            messagebox.showinfo("Install PriestBot", "Run install_windows.bat first.", parent=self.root)
-            return
-        from .install_core import installed_dir, load_settings
-        root_dir = installed_dir()
-        addons_dir = load_settings(root_dir)["addons_dir"]
-        if not messagebox.askyesno("Install PriestBridge",
-            f"Install/repair PriestBridge in:\n{addons_dir}\n\n"
-            "Windows may request administrator approval. Afterwards, type /reload in WoW.", parent=self.root):
-            return
-        self.state_text.set("Installing PriestBridge (approve UAC if Windows asks)...")
-        def worker():
+        self.log("Installing the addon. Windows may ask for permission.")
+
+        def work():
             from .install_core import install_addon_for_user
             try:
-                success = install_addon_for_user(root_dir)
-                self.events.put(("addon_done", (success, None)))
+                done = install_addon_for_user(ROOT_DIR)
+                message = ("Addon installed. Type /reload in the WoW chat." if done else
+                           "The addon was not installed. Try again and allow it when Windows asks.")
             except Exception as exc:
-                self.events.put(("addon_done", (False, str(exc))))
-        threading.Thread(target=worker, daemon=True).start()
-
-    def change_addon_folder(self):
-        if self.running:
-            messagebox.showwarning("Pause first", "Pause before changing installation settings.", parent=self.root)
-            return
-        if not self._is_permanent_install():
-            messagebox.showinfo("Install PriestBot", "Run install_windows.bat first.", parent=self.root)
-            return
-        from .install_core import installed_dir, load_settings, save_settings
-        root_dir = installed_dir()
-        settings = load_settings(root_dir)
-        chosen = filedialog.askdirectory(title="Choose WoW Interface/AddOns folder",
-                   initialdir=settings["addons_dir"] if Path(settings["addons_dir"]).is_dir() else None,
-                   parent=self.root)
-        if not chosen:
-            return
-        if Path(chosen).name.lower() != "addons":
-            if not messagebox.askyesno("Unexpected folder",
-                    f"The selected folder isn't named AddOns:\n{chosen}\nUse it anyway?", parent=self.root):
-                return
-        settings["addons_dir"] = chosen
-        settings["addon_pending"] = True
-        save_settings(root_dir, settings)
-        self.log("WoW addon folder saved: " + chosen)
-        self.log("Click Install / repair PriestBridge to copy into the new folder.")
-
-    def recreate_shortcut(self):
-        if not self._is_permanent_install():
-            messagebox.showinfo("Install PriestBot", "Run install_windows.bat first.", parent=self.root)
-            return
-        from .install_core import create_desktop_shortcut, installed_dir
-        try:
-            create_desktop_shortcut(installed_dir())
-            self.log("Desktop shortcut created/repaired.")
-        except Exception as exc:
-            messagebox.showerror("Shortcut failed", str(exc), parent=self.root)
-
-    def calibration_summary(self):
-        return "ready" if all([self.cfg.player_health,self.cfg.player_mana,self.cfg.target_health]) else "not yet set"
-
-    def configure_keys(self):
-        if self.running:
-            messagebox.showwarning("Pause first", "Pause the bot before changing spell keys.", parent=self.root)
-            return
-        window = tk.Toplevel(self.root)
-        window.title("Spell and action key bindings")
-        window.geometry("530x565")
-        window.transient(self.root)
-        window.grab_set()
-        outer = ttk.Frame(window, padding=15)
-        outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Match these keys to your WoW action bar", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        ttk.Label(outer, text="Enter a key such as 3, e, or shift+e (also ctrl+1, alt+q, ctrl+shift+r). F6/F7/F8/F9 are reserved.",
-                  wraplength=490).pack(anchor="w", pady=(3, 12))
-        vars = {}
-        grid = ttk.Frame(outer)
-        grid.pack(fill="x")
-        for idx, (action, label) in enumerate(ACTION_LABELS.items()):
-            ttk.Label(grid, text=label, width=25).grid(row=idx, column=0, sticky="w", pady=4)
-            var = tk.StringVar(value=self.cfg.keys.get(action, ""))
-            vars[action] = var
-            ttk.Entry(grid, textvariable=var, width=14).grid(row=idx, column=1, sticky="w", padx=(10, 0), pady=4)
-        ttk.Label(outer, text="Tip: assign your heal key to a self-cast macro so it never heals your enemy target.",
-                  wraplength=490).pack(anchor="w", pady=(14, 5))
-        bottom = ttk.Frame(outer)
-        bottom.pack(fill="x", side="bottom", pady=(10, 0))
-
-        def save_bindings():
-            try:
-                normalized = validate_bindings({action: var.get() for action, var in vars.items()})
-            except ValueError as exc:
-                messagebox.showerror("Fix key bindings", str(exc), parent=window)
-                return
-            self.cfg.keys = normalized
-            self.cfg.save()
-            self.log("Spell/action bindings saved: " + ", ".join(f"{k}={v}" for k, v in normalized.items()))
-            window.grab_release()
-            window.destroy()
-
-        def reset():
-            defaults = Config().keys
-            for action, var in vars.items():
-                var.set(defaults[action])
-
-        ttk.Button(bottom, text="Cancel", command=window.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(bottom, text="Save key bindings", command=save_bindings).pack(side="right")
-        ttk.Button(bottom, text="Reset defaults", command=reset).pack(side="left")
-        window.bind("<Return>", lambda _: save_bindings())
-
-    def store_flags(self):
-        self.cfg.dry_run = not self.live.get()
-        self.cfg.enable_drink = self.drink.get()
-        self.cfg.main_damage = self.damage_mode.get()
-        self.cfg.telemetry_source = self.telemetry_source.get()
-        self.cfg.input_mode = self.input_mode.get()
-        self.cfg.use_shield = self.shield.get()
-        self.cfg.use_pain = self.pain.get()
-        self.cfg.use_heal = self.heal.get()
-        self.cfg.melee_when_oom = self.melee_oom.get()
-        self.cfg.enable_movement = self.movement.get()
-        self.cfg.learning_record_gameplay = self.learn_record.get()
-        self.cfg.learning_record_corrections = self.learn_corrections.get()
-        self.cfg.learning_record_mouse = self.learn_mouse.get()
-        self.cfg.learning_record_all_keys = self.learn_all_keys.get()
-        self.cfg.learning_auto_train = self.learn_auto.get()
-        self.cfg.allowed_processes = [x.strip().lower() for x in self.processes.get().split(",") if x.strip()]
-        self.cfg.save()
-        self.log("Settings saved; DRY RUN="+str(self.cfg.dry_run))
-
-    def test_background_tab(self):
-        """Armed one-shot, never a farming run. Gives time to focus a browser."""
-        if self.running:
-            self.log("Pause farming before testing background input.")
-            return
-        if self.input_mode.get() != "background":
-            self.log("Select background input mode before testing.")
-            return
-        try:
-            from .background_input import choose_game_window, WindowsMessages
-            api = WindowsMessages()
-            target = choose_game_window(self.cfg.allowed_processes, api)
-        except Exception as exc:
-            self.log("Background test could not find WoW: " + str(exc))
-            return
-        self.background_test_cancel.set()  # cancel any previous test
-        self.background_test_cancel = threading.Event()
-        cancel = self.background_test_cancel
-        self.log(f"BACKGROUND TEST ARMED: 5s to click your browser. Will post ONE Tab to WoW pid {target.pid}.")
-        def delayed_test():
-            if cancel.wait(5.0):
-                return
-            try:
-                from .background_input import post_game_key, WindowsMessages
-                from .input_control import game_has_focus
-                if game_has_focus(self.cfg.allowed_processes):
-                    self.events.put(("log", "Test cancelled: WoW still has focus. Click your browser during countdown."))
-                    return
-                post_game_key(self.cfg.keys["next_target"], target,
-                              self.cfg.allowed_processes, api=WindowsMessages(),
-                              cancelled=cancel.is_set)
-                self.events.put(("log", "Background Tab queued to WoW (NOT confirmed processed). Check if target changed."))
-            except Exception as exc:
-                self.events.put(("log", "Background Tab test failed: " + str(exc)))
-        threading.Thread(target=delayed_test,daemon=True).start()
-
-    def show_config(self):
-        import subprocess
-        self.cfg.save()
-        if sys.platform == "win32":
-            subprocess.Popen(["notepad.exe",str(CONFIG_PATH)])
-        else:
-            self.log(str(CONFIG_PATH))
-        self.log("After editing config.json, restart the app to apply changes.")
-
-    def log(self, text):
-        self.log_area.configure(state="normal")
-        self.log_area.insert("end",time.strftime("%H:%M:%S ")+str(text)+"\n")
-        self.log_area.see("end")
-        self.log_area.configure(state="disabled")
-
-    def hotkey(self, key):
-        # Manually recorded actions are whitelisted movement keys and only when
-        # WoW has keyboard focus. The global listener never logs arbitrary keys.
-        self._demo_key_event(key, pressed=True)
-        try:
-            from pynput.keyboard import Key
-            if key == Key.f6:
-                self.events.put(("verify_addon",None))
-            elif key == Key.f7:
-                self.events.put(("calibrate",None))
-            elif key == Key.f8:
-                self.events.put(("toggle",None))
-            elif key == Key.f9:
-                # Shutdown set immediately on listener thread; not GUI polling.
-                self.stop_flag.set()
-                self.events.put(("panic",None))
-        except Exception as exc:
-            self.events.put(("log","Hotkey error: "+str(exc)))
-
-    @staticmethod
-    def _key_name(key):
-        name = getattr(key, "char", None)
-        # pynput can return a control character for Ctrl+letter; preserve key identity.
-        if name is not None and (len(str(name)) != 1 or ord(str(name)) < 32):
-            name = None
-        if name is None:
-            name = getattr(key, "name", None)
-        if name is None:
-            vk = getattr(key, "vk", None)
-            if isinstance(vk, int) and (65 <= vk <= 90 or 48 <= vk <= 57):
-                name = chr(vk).lower()
-        return str(name).lower() if name else None
-
-    def _demo_key_event(self, key, *, pressed):
-        rec = self.demo_recorder
-        if rec is None or not self.cfg.learning_record_corrections:
-            return
-        name = App._key_name(key)
-        if not name:
-            return
-        try:
-            from .input_control import game_has_focus
-            from .keybindings import normalize_binding
-            if not game_has_focus(self.cfg.allowed_processes):
-                rec.focus_lost()
-                return
-            now = time.monotonic()
-            # Composite bindings include held Shift/Ctrl/Alt. Raw key capture and
-            # canonical movement labels are separate: spell/chat keys don't
-            # become misleading movement training labels.
-            modifiers = rec._mods(rec.held_raw_keys)
-            if pressed and name in ("shift", "ctrl", "alt", "shift_l", "shift_r", "ctrl_l", "ctrl_r", "alt_l", "alt_r"):
-                modifiers = rec._mods(set(rec.held_raw_keys) | {name})
-            chord = "+".join(modifiers + [name]) if name not in ("shift", "ctrl", "alt") else name
-            bound_actions = []
-            for action, bound in self.cfg.learning_demo_keys.items():
-                try:
-                    if normalize_binding(bound) in (name, chord) and ("+" not in normalize_binding(bound) or chord == normalize_binding(bound)):
-                        bound_actions.append(action)
-                except (ValueError, TypeError):
-                    continue
-            rec.raw_key(name, pressed, now, action=bound_actions[0] if bound_actions else None,
-                        record=self.cfg.learning_record_all_keys)
-            if rec.privacy_paused or rec.capture_paused:
-                return
-            for action in bound_actions:
-                if pressed:
-                    rec.key_down(action, now)
-                else:
-                    rec.key_up(action, now)
-        except Exception:
-            pass
-
-    def _demo_mouse_click(self, x, y, button, pressed):
-        rec = self.demo_recorder
-        if rec is None or not self.cfg.learning_record_corrections or not self.cfg.learning_record_mouse:
-            return
-        try:
-            from .input_control import game_has_focus
-            from .learning import game_client_point
-            if not game_has_focus(self.cfg.allowed_processes):
-                rec.focus_lost()
-                return
-            point = game_client_point(x, y, self.cfg.allowed_processes)
-            if point is None:
-                rec.cancel_mouse()
-                return
-            rec.mouse_button(getattr(button, "name", "unknown"), pressed, *point, time.monotonic())
-        except Exception:
-            rec.cancel_mouse()
-
-    def _demo_mouse_moved(self, x, y):
-        rec = self.demo_recorder
-        if rec is None or not self.cfg.learning_record_mouse:
-            return
-        try:
-            from .input_control import game_has_focus
-            from .learning import game_client_point
-            if game_has_focus(self.cfg.allowed_processes):
-                point = game_client_point(x, y, self.cfg.allowed_processes)
-                if point is None:
-                    rec.cancel_mouse()
-                    return
-                rec.all_mouse_move(*point, time.monotonic())
-            else:
-                rec.focus_lost()
-        except Exception:
-            rec.cancel_mouse()
-
-    def _demo_mouse_scroll(self, x, y, dx, dy):
-        rec = self.demo_recorder
-        if rec is None or not self.cfg.learning_record_mouse:
-            return
-        try:
-            from .input_control import game_has_focus
-            from .learning import game_client_point
-            if not game_has_focus(self.cfg.allowed_processes):
-                rec.focus_lost()
-                return
-            point = game_client_point(x, y, self.cfg.allowed_processes)
-            if point is not None:
-                rec.scroll(*point, dx, dy, time.monotonic())
-        except Exception:
-            rec.cancel_mouse()
-
-    def key_released(self, key):
-        self._demo_key_event(key, pressed=False)
-
-    def pause_demo_input(self):
-        rec = self.demo_recorder
-        if rec is None:
-            self.log("Start a demonstration before pausing input recording.")
-            return
-        paused = not rec.capture_paused
-        rec.set_capture_paused(paused)
-        self.demo_capture_paused.set(paused)
-        self.log("Demonstration input logging " + ("PAUSED" if paused else "RESUMED"))
-
-    def configure_demo_keys(self):
-        if self.demo_recorder is not None or self.running:
-            self.log("Stop gameplay/demonstration before editing movement-demo keys.")
-            return
-        window = tk.Toplevel(self.root)
-        window.title("Manual demonstration key bindings")
-        window.transient(self.root)
-        window.grab_set()
-        ttk.Label(window, text="Movement keys become supervised labels. All other game-focused key presses are recorded in the raw timeline (not trained).\nChat text is suppressed after Enter or /; manually pause recording for other text boxes.",
-                  padding=12).pack(anchor="w")
-        vars = {}
-        for label, action in (("Move forward", "move_forward"), ("Turn left", "turn_left"),
-                              ("Turn right", "turn_right"), ("Move backward", "move_backward"),
-                              ("Strafe left", "strafe_left"), ("Strafe right", "strafe_right"),
-                              ("Jump", "jump"), ("Auto-run", "auto_run")):
-            row = ttk.Frame(window, padding=5); row.pack(fill="x")
-            ttk.Label(row, text=label, width=17).pack(side="left")
-            vars[action] = tk.StringVar(value=self.cfg.learning_demo_keys.get(action, ""))
-            ttk.Entry(row, textvariable=vars[action], width=14).pack(side="left")
-        def save():
-            from .keybindings import normalize_binding
-            try:
-                keys = {k: normalize_binding(v.get()) for k,v in vars.items()}
-                if len(set(keys.values())) != len(keys):
-                    raise ValueError("Demo keys must be distinct; use modifiers as needed")
-            except ValueError as exc:
-                messagebox.showerror("Invalid keys", str(exc), parent=window)
-                return
-            self.cfg.learning_demo_keys = keys
-            self.cfg.save()
-            window.destroy()
-            self.log("Demonstration movement keys saved")
-        ttk.Button(window, text="Save demonstration keys", command=save).pack(pady=12)
-
-    def toggle_demonstration(self):
-        if self.demo_recorder is not None:
-            self.demo_stop.set()
-            self.log("Stopping manual demonstration session...")
-            return
-        if self.running:
-            self.log("Pause the combat bot before recording manual corrections.")
-            return
-        if not self.learn_corrections.get():
-            self.log("Enable 'Record manual movement corrections' first.")
-            return
-        from .learning import SessionRecorder, learning_root
-        try:
-            rec = SessionRecorder(learning_root(), "demonstration", screenshot_period_s=.30)
-        except OSError as exc:
-            self.log("Cannot start demonstration: " + str(exc))
-            return
-        self.demo_recorder = rec
-        self.demo_capture_paused.set(False)
-        self.demo_stop.clear()
-        if self.cfg.learning_record_mouse:
-            try:
-                from pynput import mouse
-                self.demo_mouse_listener = mouse.Listener(on_move=self._demo_mouse_moved,
-                                                          on_click=self._demo_mouse_click,
-                                                          on_scroll=self._demo_mouse_scroll)
-                self.demo_mouse_listener.start()
-            except Exception as exc:
-                self.demo_recorder = None
-                rec.close()
-                self.log("Mouse listener could not start; demonstration cancelled: " + str(exc))
-                return
-        self.demo_thread = threading.Thread(target=self._demo_loop, args=(rec,), daemon=True)
-        self.demo_thread.start()
-        self.log("Demonstration ON: WoW-only inputs + visual intervals + farming labels for target selection, spell casts, loot windows and cleared slots. Requires PriestBridge v0.23 for native loot evidence; chat guarded.")
-
-    def _demo_loop(self, rec):
-        try:
-            from mss import mss
-            from .learning import game_frame
-            from .input_control import game_has_focus
-            from .bridge import monitor_bridge, BridgeNotFound
-            from .semantic_bridge import monitor_semantics
-            with mss() as sct:
-                while not self.demo_stop.is_set():
-                    if game_has_focus(self.cfg.allowed_processes):
-                        image = game_frame(sct, self.cfg.allowed_processes)
-                        if image is not None:
-                            try:
-                                rd = monitor_bridge(sct)
-                                obs = rd.observation
-                                rec.observe(obs, image=image, dry_run=True)
-                                packet = monitor_semantics(sct, rd)
-                                if packet is not None:
-                                    rec.ingest_semantic(packet)
-                                    self.semantic_packet_count = rec.semantic.packets
-                            except BridgeNotFound:
-                                pass
-                    else:
-                        rec.focus_lost()  # never turn another app's input into training data
-                    self.demo_stop.wait(.24)
-        except Exception as exc:
-            self.events.put(("log", "Demonstration recorder error: " + str(exc)))
-        finally:
-            if self.demo_mouse_listener is not None:
-                self.demo_mouse_listener.stop()
-                self.demo_mouse_listener = None
-            rec.close()
-            self.demo_recorder = None
-            self.events.put(("log", "Demonstration saved to learning_data/sessions/" + rec.session_id +
-                             f" ({rec.stats['manual_corrections']} movement labels, {rec.stats['input_events']} raw game inputs; "
-                             f"{rec.farming.events_written} farming examples)"))
-            self.events.put(("auto_train", None))
-            self.events.put(("auto_train_vision", None))
-
-    def train_now(self):
-        self._queue_training(force=True)
-
-    def _queue_training(self, force=False):
-        if not force and not self.cfg.learning_auto_train:
-            return
-        if self.training_running:
-            if force:
-                self.log("Training already running.")
-            return
-        self.training_running = True
-        self.log("Training candidate offline from recorded HUMAN corrections (no model deployment)...")
-        def work():
-            from .learning import learning_root, train_candidate
-            try:
-                result = train_candidate(learning_root())
-                if result["status"] == "candidate_created":
-                    e = result["evaluation"]
-                    msg = (f"Candidate {result['candidate_id']} trained: holdout evaluated={e['evaluated']}, "
-                           f"eligible={e['promotion_eligible']}. Click Evaluation dashboard.")
-                else:
-                    msg = "Training skipped: " + result["message"]
-                self.events.put(("log", msg))
-            except Exception as exc:
-                self.events.put(("log", "Training failed: " + str(exc)))
-            finally:
-                self.events.put(("training_done", None))
+                message = f"The addon was not installed: {exc}"
+            self.events.put(("log", message))
         threading.Thread(target=work, daemon=True).start()
 
-    def train_temporal(self):
-        self._queue_vision_training(force=True)
+    def change_addon_folder(self) -> None:
+        if not self._paused() or not self._installed():
+            return
+        from .install_core import load_settings, save_settings
+        settings = load_settings(ROOT_DIR)
+        chosen = filedialog.askdirectory(title="Choose the Interface/AddOns folder", parent=self.root)
+        if not chosen:
+            return
+        if Path(chosen).name.casefold() != "addons":
+            messagebox.showwarning("Wrong folder", "Choose the folder named AddOns, inside Interface in your WoW "
+                                   "folder.", parent=self.root)
+            return
+        settings.update(addons_dir=chosen, addon_pending=True)
+        save_settings(ROOT_DIR, settings)
+        self.log(f"AddOns folder: {chosen}")
+        self.show("Play")
+        self.install_addon()
 
-    def _queue_vision_training(self, force=False):
-        if not force and not self.cfg.learning_auto_train:
-            return
-        if self.vision_training_running:
-            if force:
-                self.log("Temporal vision training is already running")
-            return
-        self.vision_training_running = True
-        self.log("Training temporal vision candidate OFFLINE (no WoW input authority)...")
-        def work():
-            from .learning import learning_root
-            from .temporal_vision import train_temporal_candidate
+    def recreate_shortcut(self) -> None:
+        if self._installed():
+            from .install_core import create_desktop_shortcut
             try:
-                result = train_temporal_candidate(learning_root())
-                if result.get('status') == 'candidate_created':
-                    ev=result['evaluation']
-                    msg=(f"Temporal vision candidate {result['candidate_id']}: "
-                         f"holdout={ev.get('evaluated',False)}, "
-                         f"macro F1={ev.get('macro_f1','not evaluated')}, "
-                         "deployment=DISABLED. Open Vision evaluation / coverage.")
-                else:
-                    msg="Temporal vision training skipped: "+result.get('message',result.get('status','unknown'))
-                self.events.put(('log',msg))
+                create_desktop_shortcut(ROOT_DIR)
+                messagebox.showinfo("Done", "The PriestBot icon is on your desktop.", parent=self.root)
             except Exception as exc:
-                self.events.put(('log','Temporal vision training failed: '+str(exc)))
-            finally:
-                self.events.put(('vision_training_done',None))
-        threading.Thread(target=work,daemon=True).start()
+                messagebox.showerror("The icon was not created", str(exc), parent=self.root)
 
-    def view_vision(self):
-        from .learning import learning_root
-        from .temporal_vision import temporal_coverage, latest_vision_report
-        from .vision_dashboard import VisionDashboard
-        base=learning_root()
-        coverage=temporal_coverage(base)
-        coverage['_base']=base
-        VisionDashboard(self.root, coverage, latest_vision_report(base))
-
-    def view_farming(self):
-        """Read-only demonstration coverage: attempts != observed outcomes."""
-        from .learning import learning_root
-        rec = self.demo_recorder or self.bot_recorder
-        if rec is not None:
-            report = rec.farming_report()
-        else:
-            import json
-            sessions = sorted((learning_root() / 'sessions').glob('*/farming_report.json'),
-                              key=lambda p: p.parent.name, reverse=True)
-            if not sessions:
-                self.log('No farming demonstration report yet. Record a new session with PriestBridge v0.23.')
-                return
-            try:
-                report = json.loads(sessions[0].read_text(encoding='utf-8'))
-            except (OSError, ValueError) as exc:
-                self.log('Cannot open farming report: ' + str(exc))
-                return
-        win = tk.Toplevel(self.root)
-        win.title('PriestBot — Farming demonstration coverage')
-        win.geometry('980x660')
-        from tkinter import ttk
-        notebook = ttk.Notebook(win)
-        notebook.pack(fill='both', expand=True, padx=12, pady=12)
-        summary = ttk.Frame(notebook, padding=12)
-        notebook.add(summary, text='Coverage')
-        ttk.Label(summary, text='Farming demonstration: attempts vs game evidence',
-                  font=('Segoe UI', 14, 'bold')).pack(anchor='w', pady=(0, 12))
-        counts = report.get('counts') or {}
-        labels = [
-            ('Target-search attempts', 'target_search_attempt'),
-            ('Selected target events', 'target_selected'),
-            ('Spell inputs', 'rotation_input'),
-            ('Confirmed spell successes', 'spell_success'),
-            ('Spell failures', 'spell_failure'),
-            ('Loot opened', 'loot_opened'),
-            ('Loot slots cleared', 'loot_slot_cleared'),
-            ('Loot closed', 'loot_closed'),
-            ('Mouse click candidates', 'mouse_click_candidate'),
-        ]
-        for title, field in labels:
-            ttk.Label(summary, text=f'{title}: {counts.get(field, 0)}').pack(anchor='w', pady=2)
-        ttk.Label(summary, text=f"Saved input/event examples: {report.get('examples_saved', 0)}").pack(anchor='w', pady=7)
-        for guidance in report.get('recommendations') or []:
-            ttk.Label(summary, text='• ' + guidance, wraplength=890).pack(anchor='w', pady=3)
-        ttk.Label(summary, text=report.get('limitations',''), wraplength=900,
-                  foreground='#7b4a16').pack(anchor='w', pady=(15, 0))
-        events_tab = ttk.Frame(notebook, padding=8)
-        notebook.add(events_tab, text='Recent evidence')
-        cols = ('category','evidence','phase','details')
-        tree = ttk.Treeview(events_tab, columns=cols, show='headings')
-        for c, width in zip(cols, (185,225,105,430)):
-            tree.heading(c, text=c.title())
-            tree.column(c, width=width, stretch=True)
-        tree.pack(fill='both', expand=True)
-        for row in reversed(report.get('recent') or []):
-            details = ', '.join(f'{k}={str(v)[:42]}' for k,v in row.items()
-                                if k not in ('category','evidence','phase','observed_at_mono','before_frame'))
-            tree.insert('', 'end', values=(row.get('category',''),row.get('evidence',''),
-                                            row.get('phase',''),details[:240]))
-
-    def view_semantics(self):
-        """Read-only in-game binding and observed outcome report."""
-        from .learning import learning_root
-        import json
-        report = None
-        rec = self.demo_recorder or self.bot_recorder
-        if rec is not None and not rec.closed:
-            report = rec.semantics_report()
-        else:
-            sessions = sorted((learning_root() / 'sessions').glob('*/action_semantics.json'),
-                              key=lambda path: path.stat().st_mtime, reverse=True)
-            if sessions:
-                try:
-                    report = json.loads(sessions[0].read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    report = None
-        win = tk.Toplevel(self.root)
-        win.title('Action Semantics — bindings & outcomes')
-        win.geometry('940x620')
-        if not report:
-            ttk.Label(win, text='No semantic report yet. Start a demonstration with v0.21 PriestBridge loaded.',
-                      wraplength=800).pack(padx=16, pady=20)
-            return
-        summary = ttk.Label(win, text=(
-            f"Received {report.get('packets',0)} optical packets. "
-            f"Resolved {len(report.get('bindings',[]))} bindings. "
-            f"Outcomes: {report.get('counts',{})}"), wraplength=900)
-        summary.pack(anchor='w', padx=10, pady=9)
-        if not report.get('bindings'):
-            kinds=report.get('packet_types') or {}
-            expected=report.get('declared_bindings')
-            if not kinds:
-                diagnostic=('Binding packet diagnostics were not saved in this older recording. '
-                            'Install the updated PriestBridge, run /pb bindings outside combat, '
-                            'and record a new 1-minute demonstration.')
-            elif expected==0:
-                diagnostic=('PriestBridge reported zero enumerated bindings. '
-                            'Run /pb bindings outside combat and inspect GetNumBindings().')
-            elif kinds.get('B',0)==0:
-                diagnostic=(f"No binding (B) packets received. Addon declared {expected if expected is not None else 'unknown'} bindings. "
-                            'The upgraded addon interleaves binding packets with gameplay events; '
-                            'run /pb bindings and verify the new addon is installed.')
-            else:
-                diagnostic=(f"Received {kinds.get('B',0)} binding packets but none mapped. "
-                            'Inspect generation, packet decoding and key notation.')
-            ttk.Label(win, text=diagnostic, foreground='#ac4b18',
-                      wraplength=890).pack(anchor='w',padx=10,pady=(0,8))
-        kinds=report.get('packet_types') or {}
-        if kinds:
-            ttk.Label(win, text=(f"Packet types: {dict(sorted(kinds.items()))} · "
-                f"Declared bindings: {report.get('declared_bindings')} · "
-                f"Binding records: {report.get('binding_records_seen',0)}"),
-                wraplength=890).pack(anchor='w',padx=10,pady=(0,7))
-        notebook = ttk.Notebook(win)
-        notebook.pack(fill='both', expand=True, padx=10, pady=8)
-        for name, cols, rows in (
-            ('Bindings', ('key','action_type','action_id','action_name','command'), report.get('bindings',[])),
-            ('Recent evidence', ('event','input','action','status','game_event','evidence'), report.get('recent',[]))):
-            page=ttk.Frame(notebook)
-            notebook.add(page,text=name)
-            tree=ttk.Treeview(page,columns=cols,show='headings')
-            for col in cols:
-                tree.heading(col,text=col.replace('_',' ').title())
-                tree.column(col,width=130 if col != 'action_name' else 240,anchor='w')
-            for row in rows[-100:]:
-                tree.insert('','end',values=[str(row.get(k,'')) for k in cols])
-            vscroll=ttk.Scrollbar(page,orient='vertical',command=tree.yview)
-            tree.configure(yscrollcommand=vscroll.set)
-            vscroll.pack(side='right', fill='y')
-            tree.pack(fill='both',expand=True)
-        ttk.Label(win,text='Attempt is not success. Macro conditions and unreadable consumable auras remain unknown.',
-                  wraplength=900).pack(anchor='w',padx=10,pady=8)
-
-    def view_evaluation(self):
-        from .learning import latest_report, learning_root, training_coverage
-        from .learning_dashboard import LearningDashboard
-        base = learning_root()
-        report = latest_report(base)
-        LearningDashboard(self.root, report, training_coverage(base), base=base,
-                          starting_tab="evaluation")
-
-    def view_coverage(self):
-        from .learning import latest_report, learning_root, training_coverage
-        from .learning_dashboard import LearningDashboard
-        base = learning_root()
-        LearningDashboard(self.root, latest_report(base), training_coverage(base),
-                          base=base, starting_tab="coverage")
-
-    def open_learning_data(self):
-        from .learning import learning_root
-        folder = learning_root()
-        folder.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            os.startfile(str(folder))
-        else:
-            self.log("Learning data: " + str(folder))
-
-    def approve_advisory(self):
-        from .learning import latest_report, learning_root, promote_advisory
-        report = latest_report(learning_root())
-        if not report:
-            self.log("No candidate to approve.")
-            return
-        ev = report["evaluation"]
-        if not (ev["evaluated"] and ev["promotion_eligible"]):
-            self.log("Candidate BLOCKED: evaluation gate not passed. See Evaluation dashboard.")
-            return
-        if not messagebox.askyesno("Approve advisory ONLY",
-            "Enable this evaluated model for read-only movement suggestions?\n"
-            "It will NOT send any game inputs or change combat decisions.", parent=self.root):
-            return
-        try:
-            promote_advisory(learning_root(), report["candidate_id"])
-            self.log("Evaluated movement model activated in ADVISORY ONLY mode. Restart bot to show suggestions.")
-        except ValueError as exc:
-            self.log("Candidate not approved: " + str(exc))
-
-    def verify_addon(self):
-        if self.running:
-            self.log("Pause the bot before verifying addon telemetry.")
-            return
-        try:
-            from mss import mss
-            from .bridge import monitor_bridge
-            with mss() as sct:
-                rd = monitor_bridge(sct)
-            obs = rd.observation
-            extra = (f", casting={obs.casting}, spell_error={obs.error or 'none'}, "
-                     f"event_seq={obs.error_seq}" if obs.error_seq is not None
-                     else ", legacy v0.6 addon (no spell signals)")
-            if obs.success_seq is not None:
-                extra += (f", Shield={obs.shield_aura}, Pain={obs.pain_aura}, "
-                          f"last_success={obs.success_spell or 'none'}, success_seq={obs.success_seq}, "
-                          f"target_seq={obs.target_seq}")
-            else:
-                extra += ", no v0.8 aura/success telemetry"
-            result = (f"PriestBridge at ({rd.marker_x}, {rd.marker_y}), "
-                      f"scale {rd.scale:.2f}; HP={obs.hp:.0%}, "
-                      f"Mana={obs.mana:.0%}, Target={obs.target_hp:.0%}" + extra)
-            self.log(result)
-            self.state_text.set("Addon detected. Inspect percentages before live input.")
-            self.values_text.set(f"HP {obs.hp:.0%}  | Mana {obs.mana:.0%}  | Target {obs.target_hp:.0%}")
-            self.aura_text.set(f"Shield: {obs.shield_aura or 'legacy/unknown'}  |  "
-                               f"Pain: {obs.pain_aura or 'legacy/unknown'}  |  "
-                               f"Last cast: {obs.success_spell or 'none'}")
-            self.target_text.set(f"Target generation: {obs.target_seq if obs.target_seq is not None else '--'}  |  "
-                                 f"Success sequence: {obs.success_seq if obs.success_seq is not None else '--'}")
-        except Exception as exc:
-            self.log("Addon telemetry unavailable: " + str(exc))
-            self.state_text.set("Addon detection failed. Verify /pb show and client compatibility.")
-
-    def capture(self):
-        if self.running:
-            self.log("Pause the bot before calibrating.")
-            return
-        try:
-            from mss import mss
-            from .vision import full_screenshot
-            from .calibrator import BarCalibrator
-            with mss() as sct:
-                image, x, y = full_screenshot(sct)
-            existing = {name: getattr(self.cfg, name) for name in
-                        ("player_health", "player_mana", "target_health")}
-            BarCalibrator(self.root,image,x,y,self.calibrated,existing=existing)
-        except Exception as exc:
-            self.log("Calibration failed: "+str(exc))
-
-    def calibrated(self, rects):
-        for name, rect in rects.items():
-            setattr(self.cfg,name,rect)
-        self.cfg.save()
-        self.calibration_text.set("Bar calibration: " + self.calibration_summary())
-        self.state_text.set("Calibrated. Begin with DRY RUN to verify sensor percentages.")
-        self.log("Calibration saved. HP: {} Mana: {} Target: {}".format(
-            self.cfg.player_health, self.cfg.player_mana, self.cfg.target_health))
-
-    def toggle(self):
-        if self.running:
-            self.stop_flag.set()
-            self.log("Pause requested")
-            return
-        if self.demo_recorder is not None:
-            self.log("Stop manual demonstration first.")
-            return
-        if self.telemetry_source.get() == "manual" and not all(
-            [self.cfg.player_health,self.cfg.player_mana,self.cfg.target_health]
-        ):
-            self.log("Calibrate all three bars first or select addon telemetry.")
-            return
-        self.store_flags()
-        if self.cfg.enable_movement and self.cfg.telemetry_source != "addon":
-            self.log("Movement requires PriestBridge addon telemetry to report range/facing events. Select addon first.")
-            return
-        if self.cfg.input_mode == "background":
-            if self.cfg.telemetry_source != "addon":
-                self.log("Background mode requires addon telemetry (visual manual calibration is not verified for this mode).")
-                return
-            if not self.listener or not getattr(self.listener, "running", False):
-                self.log("Background mode requires the F9 emergency hotkey listener. Fix hotkeys before starting.")
-                return
-            try:
-                from .background_input import choose_game_window
-                target = choose_game_window(self.cfg.allowed_processes)
-                self.log(f"Bound background input to WoW PID {target.pid}, HWND {target.hwnd} ({target.title}).")
-                self.game_target = target
-            except Exception as exc:
-                self.log("Cannot start background mode: " + str(exc))
-                return
-        else:
-            self.game_target = None
-        self.background_test_cancel.set()
-        self.stop_flag.clear()
-        self.running=True
-        self.worker=threading.Thread(target=self.loop,daemon=True)
-        self.worker.start()
-        self.state_text.set("Running: DRY RUN" if self.cfg.dry_run else "Running: LIVE INPUT")
-        self.log("Started " + ("DRY RUN" if self.cfg.dry_run else "LIVE INPUT") +
-                 (" (background PostMessage; queued does NOT confirm accepted)"
-                  if self.cfg.input_mode == "background" else " (foreground)"))
-
-    def panic(self):
-        self.background_test_cancel.set()
-        self.stop_flag.set()
-        self.state_text.set("PANIC STOP - no further inputs")
-        self.log("F9 emergency stop")
-
-    def loop(self):
-        try:
-            from mss import mss
-            from .vision import monitor_bars
-            from .bridge import monitor_bridge, BridgeNotFound
-            from .telemetry_guard import TelemetryGuard
-            from .input_control import game_has_focus, press_game_key, hold_game_key
-            from .background_input import target_is_valid, post_game_key, post_game_hold
-            background = self.cfg.input_mode == "background"
-            target = getattr(self, "game_target", None)
-            with mss() as sct:
-                engine=PriestEngine(self.cfg)
-                from .learning import SessionRecorder, learning_root, game_frame, Advisory, observation_dict
-                rec = None
-                if self.cfg.learning_record_gameplay:
-                    try:
-                        rec = SessionRecorder(learning_root(), "bot")
-                        self.bot_recorder = rec
-                        self.events.put(("log", "Recording bot session: " + rec.session_id))
-                    except OSError as exc:
-                        self.events.put(("log", "Learning recorder disabled: " + str(exc)))
-                advisory = Advisory(learning_root())
-                last_advice = float('-inf')
-                last_metrics=0.0
-                last_status=""
-                last_error_seq=None
-                last_success_seq=None
-                guard = TelemetryGuard(self.cfg.telemetry_grace_s,
-                                       self.cfg.telemetry_recovery_frames)
-                while not self.stop_flag.is_set():
-                    if background:
-                        if target is None or not target_is_valid(target, self.cfg.allowed_processes):
-                            self.events.put(("log", "STOPPED: WoW background window disappeared, changed or was minimized"))
-                            self.events.put(("status", "STOPPED: WoW window unavailable"))
-                            self._alarm()
-                            break
-                    elif not game_has_focus(self.cfg.allowed_processes):
-                        if last_status != "Game not foreground; paused":
-                            last_status = "Game not foreground; paused"
-                            self.events.put(("status",last_status))
-                        self.stop_flag.wait(0.4)
-                        continue
-                    if self.cfg.telemetry_source == "addon":
-                        try:
-                            reading = monitor_bridge(sct)
-                        except BridgeNotFound as exc:
-                            first_bad = guard.missing_since is None
-                            check = guard.failed(time.monotonic(), str(exc))
-                            if first_bad:
-                                self.events.put(("status", "PAUSED: verifying lost addon telemetry; no keys sent"))
-                                self.events.put(("log", "Telemetry lost: " + str(exc) +
-                                                 "; all inputs paused while checking"))
-                            if check.state == 'stop':
-                                self.events.put(("status", "STOPPED: addon telemetry did not recover"))
-                                self.events.put(("log", f"STOPPED: addon telemetry invalid for "
-                                                 f"{check.elapsed_s:.1f}s: {check.detail}"))
-                                self._alarm()
-                                break
-                            self.stop_flag.wait(max(0.1, self.cfg.scan_period_s))
-                            continue
-                        check = guard.succeeded(time.monotonic())
-                        if check.state == 'stop':
-                            self.events.put(("status", "STOPPED: addon telemetry recovery timed out"))
-                            self.events.put(("log", f"STOPPED: addon telemetry recovery exceeded "
-                                             f"{check.elapsed_s:.1f}s; no inputs sent during outage"))
-                            self._alarm()
-                            break
-                        if check.state == 'pause':
-                            # A single clean frame after a failure is not enough;
-                            # never act on an unconfirmed recovery frame.
-                            self.stop_flag.wait(max(0.1, self.cfg.scan_period_s))
-                            continue
-                        if check.state == 'recovered':
-                            self.events.put(("log", f"Telemetry restored after {check.elapsed_s:.1f}s "
-                                             f"({self.cfg.telemetry_recovery_frames} clean frames); resuming"))
-                            self.events.put(("status", "Telemetry restored; resuming"))
-                        obs = reading.observation
-                    else:
-                        obs=monitor_bars(sct,self.cfg)
-                    now=time.monotonic()
-                    if obs.error_seq is not None:
-                        if last_error_seq is None:
-                            last_error_seq=obs.error_seq
-                        elif obs.error_seq != last_error_seq:
-                            last_error_seq=obs.error_seq
-                            self.events.put(("log", f"Addon spell signal: {obs.error or 'expired/none'} (event {obs.error_seq})"))
-                    if obs.success_seq is not None:
-                        if last_success_seq is None:
-                            last_success_seq=obs.success_seq
-                        elif obs.success_seq != last_success_seq:
-                            last_success_seq=obs.success_seq
-                            self.events.put(("log", f"Confirmed cast event: {obs.success_spell or 'other'} (seq {obs.success_seq})"))
-                    if now-last_metrics > .45:
-                        extras = (f"  |  Casting {'yes' if obs.casting else 'no'}"
-                                  if obs.casting is not None else "")
-                        self.events.put(("metrics",f"HP {obs.hp:.0%}  |  Mana {obs.mana:.0%}  |  Target {obs.target_hp:.0%}" + extras))
-                        self.events.put(("aura", (obs.shield_aura or 'legacy/unknown',
-                                                  obs.pain_aura or 'legacy/unknown',
-                                                  obs.success_spell or 'none')))
-                        self.events.put(("target",(obs.target_seq,obs.success_seq)))
-                        last_metrics=now
-                    result=engine.update(obs,now)
-                    if rec is not None:
-                        try:
-                            image = (game_frame(sct, self.cfg.allowed_processes)
-                                     if now - rec.last_frame_at >= rec.screenshot_period_s else None)
-                            rec.observe(obs, decision=result, image=image, mono=now, dry_run=self.cfg.dry_run)
-                            if self.cfg.telemetry_source == 'addon':
-                                from .semantic_bridge import monitor_semantics
-                                packet = monitor_semantics(sct, reading)
-                                if packet is not None:
-                                    rec.ingest_semantic(packet, now)
-                            # Read-only learned suggestions; never pass to engine/input code.
-                            if advisory.names and image is not None and now - last_advice >= 8.0:
-                                suggestion = advisory.predict(image, observation_dict(obs))
-                                if suggestion and suggestion[1] >= .60:
-                                    self.events.put(("log", f"ADVISORY ONLY: {suggestion[0]} "
-                                                     f"(confidence {suggestion[1]:.0%}); no key sent"))
-                                    last_advice = now
-                        except Exception as exc:
-                            self.events.put(("log", "Learning recording stopped: " + str(exc)))
-                            rec.close()
-                            rec = None
-                    self.events.put(("decision",result.reason))
-                    if result.stop:
-                        self.events.put(("status", "STOPPED: "+result.reason))
-                        self.events.put(("log", "STOPPED: "+result.reason))
-                        self._alarm()
-                        break
-                    if result.action:
-                        verb = "WOULD " if self.cfg.dry_run else ("POST " if background else "DO ")
-                        self.events.put(("log", verb + result.action + " - " + result.reason))
-                        if not self.cfg.dry_run:
-                            if result.action in ('move_forward', 'turn_right'):
-                                seconds = (self.cfg.approach_pulse_s if result.action == 'move_forward'
-                                           else self.cfg.turn_pulse_s)
-                                if background:
-                                    post_game_hold(self.cfg.keys[result.action], target,
-                                                   self.cfg.allowed_processes,
-                                                   seconds=seconds,
-                                                   cancelled=self.stop_flag.is_set)
-                                else:
-                                    hold_game_key(self.cfg.keys[result.action], self.cfg.allowed_processes,
-                                                  seconds=seconds, cancelled=self.stop_flag.is_set)
-                            elif background:
-                                post_game_key(self.cfg.keys[result.action], target,
-                                              self.cfg.allowed_processes,
-                                              cancelled=self.stop_flag.is_set)
-                            else:
-                                # Test foreground AGAIN just before sending the key.
-                                press_game_key(self.cfg.keys[result.action], self.cfg.allowed_processes)
-                    if result.reason!=last_status:
-                        last_status=result.reason
-                        self.events.put(("status",last_status))
-                    self.stop_flag.wait(max(0.1,self.cfg.scan_period_s))
-        except Exception as exc:
-            self.events.put(("status","ERROR: "+str(exc)))
-            self.events.put(("log","ERROR: "+repr(exc)))
-            self._alarm()
-        finally:
-            if 'rec' in locals() and rec is not None:
-                rec.close()
-                self.bot_recorder = None
-                self.events.put(("log", "Learning session saved: " + rec.session_id))
-                self.events.put(("auto_train", None))
-            self.stop_flag.set()
-            self.events.put(("stopped",None))
-
-    def _alarm(self):
-        if sys.platform=="win32":
-            try:
-                import winsound
-                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
-            except Exception:
-                pass
-
-    def poll_events(self):
-        try:
-            while True:
-                kind, value=self.events.get_nowait()
-                if kind=="log":self.log(value)
-                elif kind=="status":self.state_text.set(value)
-                elif kind=="metrics":self.values_text.set(value)
-                elif kind=="aura":
-                    shield,pain,success=value
-                    self.aura_text.set(f"Shield: {shield}  |  Pain: {pain}  |  Last confirmed cast: {success}")
-                elif kind=="target":
-                    target,success=value
-                    self.target_text.set(f"Target generation: {target if target is not None else '--'}  |  "
-                                         f"Success sequence: {success if success is not None else '--'}")
-                elif kind=="decision": self.decision_text.set("Decision: "+value)
-                elif kind=="calibrate":self.capture()
-                elif kind=="verify_addon":self.verify_addon()
-                elif kind=="toggle":self.toggle()
-                elif kind=="panic":self.panic()
-                elif kind=="addon_done":
-                    success, error = value
-                    self.log("PriestBridge installed. Type /reload in WoW." if success else
-                             "Addon update pending: " + (error or "UAC denied or copy failed."))
-                    self.state_text.set("Addon installed — /reload in WoW" if success else "Addon update pending")
-                elif kind=="auto_train": self._queue_training()
-                elif kind=="auto_train_vision": self._queue_vision_training()
-                elif kind=="training_done": self.training_running=False
-                elif kind=="vision_training_done": self.vision_training_running=False
-                elif kind=="stopped":
-                    self.running=False
-                    self.log("Worker stopped")
-        except queue.Empty:
-            pass
-        self.root.after(120,self.poll_events)
-
-    def close(self):
-        self.background_test_cancel.set()
-        self.stop_flag.set()
-        self.demo_stop.set()
-        if self.demo_mouse_listener is not None:
-            self.demo_mouse_listener.stop()
-        if self.listener:self.listener.stop()
+    def close(self) -> None:
+        self.stop.set()
+        self.closed.set()
+        if self.listener:
+            self.listener.stop()
         self.root.destroy()
 
 
-def main():
-    root=tk.Tk()
-    App(root)
+def main() -> None:
+    if WINDOWS:
+        import ctypes
+        try:  # sharp text, and the same pixels as the screen reader
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except (AttributeError, OSError):
+            pass
+    root = tk.Tk()
+    App(root).start_watching()
     root.mainloop()
 
-if __name__=="__main__":
+
+if __name__ == "__main__":
     main()

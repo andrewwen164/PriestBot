@@ -4,6 +4,10 @@ import os
 import sys
 
 
+class FocusLost(RuntimeError):
+    """WoW is no longer the active window, so nothing may be pressed."""
+
+
 def foreground_process() -> tuple[str, str]:
     """Return (executable base name, window title) for actual foreground window."""
     if sys.platform != "win32":
@@ -42,9 +46,10 @@ def game_has_focus(allowed_processes: list[str]) -> bool:
 
 def press_game_key(key: str, allowed_processes: list[str]):
     if not game_has_focus(allowed_processes):
-        raise RuntimeError("Game lost focus; no key was sent")
+        raise FocusLost("Game lost focus; no key was sent")
     from .keybindings import parse_binding
     import pydirectinput
+    pydirectinput.PAUSE = .02  # default is .1 s after every key event
     modifiers, base = parse_binding(key)
     # No scripted mouse movement, keyboard hook evasion, or injected DLLs.
     # Hold each modifier only for the discrete spell keypress. Always release it,
@@ -55,7 +60,7 @@ def press_game_key(key: str, allowed_processes: list[str]):
             pydirectinput.keyDown(modifier)
             held.append(modifier)
         if not game_has_focus(allowed_processes):
-            raise RuntimeError("Game lost focus during modifier input; spell key was not sent")
+            raise FocusLost("Game lost focus during modifier input; spell key was not sent")
         pydirectinput.press(base)
     finally:
         for modifier in reversed(held):
@@ -72,13 +77,14 @@ def hold_game_key(key: str, allowed_processes: list[str], *,
     from .keybindings import parse_binding
     import pydirectinput
     import time
+    pydirectinput.PAUSE = .02
     mods, base = parse_binding(key)
     if mods:
         raise ValueError('Movement binds must be single keys without modifiers')
-    if not .05 <= seconds <= 1.5:
-        raise ValueError('Movement pulse outside 0.05-1.5s safety limits')
+    if not .02 <= seconds <= 1.5:
+        raise ValueError('Movement pulse outside 0.02-1.5s safety limits')
     if not game_has_focus(allowed_processes):
-        raise RuntimeError('Game lost focus; cannot move')
+        raise FocusLost('Game lost focus; cannot move')
     if cancelled and cancelled():
         raise RuntimeError('Movement cancelled')
     pydirectinput.keyDown(base)
@@ -88,7 +94,7 @@ def hold_game_key(key: str, allowed_processes: list[str], *,
             if cancelled and cancelled():
                 raise RuntimeError('Movement cancelled')
             if not game_has_focus(allowed_processes):
-                raise RuntimeError('Game lost focus during movement; key released')
+                raise FocusLost('Game lost focus during movement; key released')
             time.sleep(min(.03, max(0.0, deadline - time.monotonic())))
     finally:
         pydirectinput.keyUp(base)

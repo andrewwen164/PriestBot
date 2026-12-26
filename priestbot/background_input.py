@@ -232,6 +232,11 @@ class WindowsMessages:
     def foreground_hwnd(self):
         return int(self.u.GetForegroundWindow() or 0)
 
+    def bring_to_front(self, hwnd: int) -> None:
+        """Works only while our own window is active, as after a button click."""
+        self.u.SetForegroundWindow.argtypes = [self.wintypes.HWND]
+        self.u.SetForegroundWindow(hwnd)
+
     def vk_for_char(self, char: str) -> int:
         return int(self.u.VkKeyScanW(char))
 

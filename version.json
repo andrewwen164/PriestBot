@@ -1,4 +1,4 @@
 {
-  "version": "0.23.3",
-  "description": "Classic Priest desktop shortcut icon cache repair; existing combat and Learning Mode unchanged."
+  "version": "1.7.2",
+  "description": "Level 40 Shadow rotation driven by the game's own global cooldown, cast and channel state, with guided setup, looting and Discord alerts."
 }

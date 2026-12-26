@@ -22,7 +22,7 @@ APP_NAME = "PriestBot"
 DEFAULT_WOW_ADDONS = r"C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns"
 SETTINGS_FILENAME = "install_settings.json"
 STATUS_FILENAME = "last_update_status.json"
-APP_VERSION = "0.23.3"
+APP_VERSION = "1.7.2"
 REQUIRED = {
     "launch.py", "requirements.txt", "run_windows.bat",
     "priestbot/__init__.py", "priestbot/app.py", "priestbot/install_core.py",
@@ -31,7 +31,7 @@ REQUIRED = {
 }
 ROOT_FILES = {
     "README.md", ".gitignore", "launch.py", "requirements.txt",
-    "run_windows.bat", "setup_windows.bat", "install_windows.bat",
+    "run_windows.bat", "install_windows.bat",
     "installer.py", "updater_runner.py", "version.json",
 }
 MAX_RELEASE_BYTES = 32 * 1024 * 1024
@@ -212,6 +212,17 @@ def apply_release(source: Path, dest: Path, *, install_deps: bool = True) -> str
     return version
 
 
+def rendered_addon(root: Path) -> dict[str, bytes]:
+    """The addon files as they should be in WoW, with the player's loot rules filled in."""
+    from .config import Config
+    from .loot import apply_rules
+    source = root / "addons" / "PriestBridge"
+    files = {name: (source / name).read_bytes() for name in ("PriestBridge.lua", "PriestBridge.toc")}
+    lua = files["PriestBridge.lua"].decode("utf-8")
+    files["PriestBridge.lua"] = apply_rules(lua, Config.load(root / "config.json")).encode("utf-8")
+    return files
+
+
 def copy_addon(source_dir: Path, addons_dir: Path, backup_root: Path) -> bool:
     """Update only PriestBridge's own .toc/.lua files, leaving other addons alone."""
     if not addons_dir.is_dir():
@@ -308,9 +319,11 @@ def request_admin_addon_install(root: Path) -> bool:
 def install_addon_for_user(root: Path, *, allow_elevation: bool = True) -> bool:
     settings = load_settings(root)
     directory = Path(settings["addons_dir"])
-    source_dir = root / "addons" / "PriestBridge"
     try:
-        changed = copy_addon(source_dir, directory, root / "backups" / "addons")
+        with tempfile.TemporaryDirectory(prefix="priestbridge-") as temp:
+            for name, content in rendered_addon(root).items():
+                (Path(temp) / name).write_bytes(content)
+            changed = copy_addon(Path(temp), directory, root / "backups" / "addons")
         log(root, f"PriestBridge {'installed/updated' if changed else 'already up to date'}: {directory}")
         settings["addon_pending"] = False
         save_settings(root, settings)
@@ -343,7 +356,7 @@ def create_desktop_shortcut(root: Path) -> None:
         "$link=$shell.CreateShortcut($shortcut);"
         "$link.TargetPath=" + ps_literal(str(root / "run_windows.bat")) + ";"
         "$link.WorkingDirectory=" + ps_literal(str(root)) + ";"
-        "$link.Description='PriestBot - private server companion';"
+        "$link.Description='PriestBot';"
         "$link.IconLocation=" + ps_literal(str(icon_path) + ",0") + ";"
         "$link.Save()"
     )
