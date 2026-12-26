@@ -200,3 +200,26 @@ def test_the_shield_goes_up_before_mind_flay_at_full_health():
 def test_the_shield_goes_up_when_an_enemy_attacks_first():
     e = ShadowEngine(Config())
     assert decide(replace(FIGHT, shield=None), engine=e).action == "shield"
+
+
+NEXT_ATTACKER = replace(FIGHT, target_hp=1.0, target_seq=5, attackers=1, near=0)
+
+
+def test_an_attacker_that_is_still_far_away_is_kept():
+    """Seen in a real recording: it was passed over, was the only enemy, and was never fought."""
+    e = ShadowEngine(Config())
+    decide(replace(NEXT_ATTACKER, target_exists=False, target_seq=4), engine=e, now=99.0)
+    coming = replace(NEXT_ATTACKER, in_range=False, target_on_me=True)
+    decide(coming, engine=e, now=100.0)
+    assert decide(replace(coming, in_range=True), engine=e, now=101.0).action == "mind_blast"
+
+
+@pytest.mark.parametrize("on_me", [None, False])
+def test_a_passed_over_target_is_fought_when_there_is_no_other(on_me):
+    e = ShadowEngine(Config())
+    decide(replace(NEXT_ATTACKER, target_exists=False, target_seq=4), engine=e, now=99.0)
+    decide(replace(NEXT_ATTACKER, in_range=False, target_on_me=on_me), engine=e, now=100.0)
+    close = replace(NEXT_ATTACKER, in_range=True, target_on_me=True, near=1)
+    decisions = [decide(close, engine=e, now=100.5 + i / 10) for i in range(30)]
+    assert not any(d.action == "turn" for d in decisions)
+    assert decisions[-1].action == "mind_blast"

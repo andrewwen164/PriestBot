@@ -1,7 +1,7 @@
 ## Interface: 16001
-## Title: PriestBridge v1.7.0
+## Title: PriestBridge v1.7.1
 ## Notes: Shows cooldown, cast and spell state for PriestBot as a small strip of coloured squares and applies your loot rules.
 ## Author: PriestBot
-## Version: 1.7.0
+## Version: 1.7.1
 ## SavedVariables: PriestBridgeSettings
 PriestBridge.lua

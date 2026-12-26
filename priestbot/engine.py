@@ -36,6 +36,7 @@ IN_RANGE_WALK_S = .3      # walk on a little, because the enemy may step back
 STUCK_S = 15.0
 NO_TARGET_STOP_S = 300.0
 MAX_IGNORED = 10
+PASS_OVER_S = 2.0        # in a fight: time for Tab to find another enemy than this one
 TOO_FAR_S = 10.0          # Mind Flay reaches less far than the rest, and casters stay away
 MAX_TURNS = 8
 MAX_UNREACHABLE = 12      # in a row, then something is wrong
@@ -75,6 +76,7 @@ class ShadowEngine:
         self.passed_over = 0                 # targets skipped for one that attacks us
         self.fed_tries, self.fed_at = 0, NEVER
         self.last: State | None = None
+        self.last_now = NEVER
         self.pending: Press | None = None
         self.last_press: Press | None = None
         self.ignored = 0
@@ -86,6 +88,7 @@ class ShadowEngine:
         self.healing = False
         self.saving_mana = False
         self.skip_seq: int | None = None     # target we gave up on
+        self.skipped_at = NEVER
         self.search_misses = 0
         self.search_at = NEVER
         self.no_target_since: float | None = None
@@ -127,6 +130,7 @@ class ShadowEngine:
 
     def _skip(self, s: State) -> None:
         self.skip_seq = s.target_seq
+        self.skipped_at = self.last_now
 
     def _on_success(self, s: State, now: float) -> None:
         # If the client hides the spell, it was the one we just pressed.
@@ -176,7 +180,7 @@ class ShadowEngine:
 
     def _observe(self, s: State, now: float) -> None:
         old = self.last
-        self.last = s
+        self.last, self.last_now = s, now
         if old is None:
             self._new_target(now, s.target_hp)
             return
@@ -189,6 +193,11 @@ class ShadowEngine:
             self._new_target(now, s.target_hp)
             self.looter.seen = None
             self.skip_seq = None
+        if s.combat and self.skip_seq is not None and now - self.skipped_at > PASS_OVER_S:
+            # Tab found no other enemy, so this is the one to fight.
+            self.skip_seq = None
+            self.turns = 0
+            self.progress_at, self.progress_hp = now, s.target_hp
         if s.success_seq != old.success_seq:
             self._on_success(s, now)
         if s.error_seq != old.error_seq:
@@ -390,7 +399,7 @@ class ShadowEngine:
         self.patrolling = self.patrolling and self.cfg.patrol  # it can be switched off on the way
         if self.patrolling and not s.combat:
             return self._patrol(s, can, now)
-        look_around = self.cfg.search and self._can_turn
+        look_around = self.cfg.search and self._can_turn and not (s.combat and s.target_seq == self.skip_seq)
         if self.search_misses >= (1 if look_around else 8):
             self.search_misses = 0
             if look_around and self.looks_left > 0:
@@ -478,7 +487,8 @@ class ShadowEngine:
                                        "Turning to face the target")
             self.want_turn = False
         if s.combat and not self.pulled and self.passed_over < 4 and (
-                (s.target_on_me is False and s.attackers) or s.in_range is False):
+                (s.target_on_me is False and s.attackers)
+                or (s.in_range is False and (s.target_on_me is not True or (s.attackers or 0) > 1))):
             self.passed_over += 1
             self._skip(s)
             return Decision(None, "Looking for the enemy that attacks you")

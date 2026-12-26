@@ -1,4 +1,4 @@
--- PriestBridge v1.7.0: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.7.1: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
 -- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
@@ -836,6 +836,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.7.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.7.1: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end
