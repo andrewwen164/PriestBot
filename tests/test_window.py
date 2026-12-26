@@ -201,3 +201,45 @@ def test_clicking_the_overlay_leaves_the_game_active(app):
         assert in_front() == game.pid
     finally:
         game.kill()
+
+
+def test_sessions_are_listed_and_moments_can_be_marked(app, tmp_path, monkeypatch):
+    import json
+    from priestbot import app as module
+    monkeypatch.setattr(module, "RECORDINGS", tmp_path)
+    app.show("Sessions")
+    folder = tmp_path / "2026-12-26_22-05-51"
+    folder.mkdir()
+    (folder / "summary.json").write_text(json.dumps({
+        "version": "1.8.0", "started": "2026-12-26T22:05:51", "live": True, "minutes": 12.0, "kills": 9,
+        "kills_per_hour": 45, "looted": 8, "left_behind": 1, "deaths": 0, "problem_counts": {"spinning": 1},
+        "problems": [{"clock": "22:09:10", "kind": "spinning", "text": "Turned in place", "pictures": []}]}))
+    app.show("Sessions")
+    texts = [w["text"] for box in app.session_list.winfo_children() for w in box.winfo_children()]
+    assert any("9 kills, 45 per hour, 8 looted, 1 left, 1 problem" in t for t in texts)
+    assert "22:09  Turned in place" in texts
+    app._hotkey("mark")
+    assert app.notice == "Nothing is being recorded right now."
+    app.flight, app.worker = SimpleNamespace(mark=lambda: marked.append(1)), object()
+    marked = []
+    app._hotkey("mark")
+    assert marked and app.notice == "Moment saved."
+    app.worker = app.flight = None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_pictures_show_only_the_active_game_window(app):
+    import os
+    import psutil
+    from priestbot.flight import windows_grab
+    from priestbot.input_control import game_has_focus
+    me = [psutil.Process(os.getpid()).name()]
+    app.root.attributes("-topmost", True)
+    app.root.focus_force()
+    for _ in range(20):
+        app.root.update()
+    if not game_has_focus(me):
+        pytest.skip("this window cannot be made the active one here")
+    image = windows_grab(me)()()
+    assert image.size == (app.root.winfo_width(), app.root.winfo_height())
+    assert windows_grab(["wow.exe"])()() is None
