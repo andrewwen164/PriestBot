@@ -1,4 +1,4 @@
--- PriestBridge v1.6.0: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.7.0: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
 -- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
@@ -14,7 +14,7 @@ local LOOT = {enabled = false, signature = 0, money = true, quest = true, walk =
               quality = {}, ids = {}, names = {}, contains = {}, patterns = {}}
 -- LOOT_RULES_END
 
-local PROTOCOL = 7
+local PROTOCOL = 1 -- 1 to 7
 local GCD_SECONDS = 1.5
 local TILES_PER_ROW, TILE_COUNT, TILE, STEP = 14, 70, 8, 10
 
@@ -62,7 +62,7 @@ local FIELDS = {
     {'target_seq', 4},
     {'loot_open', 1}, {'loot_blocked', 1}, {'loot_seq', 4}, {'loot_rules', 12},
     {'in_range', 2}, {'target_on_me', 2}, {'attackers', 3}, {'near', 3}, {'nameplates', 2},
-    {'well_fed', 2},
+    {'well_fed', 2}, {'target_loot', 2},
     {'pos_ok', 1}, {'pos_x', 19}, {'pos_y', 19}, {'map_id', 12}, {'facing', 10},
     {'key_index', 5}, {'key_mods', 3}, {'key_code', 6},
     {'checksum', 8},
@@ -479,22 +479,44 @@ end
 -- on only while a dead enemy that you have not looted is selected, then your own
 -- setting comes back.
 local walkToBody
+-- WoW's Interact Key opens the nearest body without selecting it. It is on for
+-- two minutes after each fight, for bodies that were left behind when another enemy came.
+local openNearest
+local function setCVar(name, value) return pcall((C_CVar and C_CVar.SetCVar) or SetCVar, name, value) end
+local function getCVar(name) return read((C_CVar and C_CVar.GetCVar) or GetCVar, name) end
+do
+    local before, fightEnded = {}, nil
+    local wantedValues = {SoftTargetInteract = '3', SoftTargetInteractArc = '2'} -- always, all around
+    function openNearest(inFight, possible)
+        if inFight then fightEnded = GetTime() return end -- settings may be locked in a fight
+        local on = possible and LOOT.enabled and LOOT.walk and fightEnded and GetTime() - fightEnded < 120
+        for name, value in pairs(wantedValues) do
+            if on and before[name] == nil then
+                local ok, old = getCVar(name)
+                if ok and old and setCVar(name, value) then before[name] = old end
+            elseif not on and before[name] ~= nil then
+                if setCVar(name, before[name]) then before[name] = nil end
+            end
+        end
+    end
+end
 do
     local before
-    local function set(value)
-        return pcall((C_CVar and C_CVar.SetCVar) or SetCVar, 'autoInteract', value)
-    end
+    local function set(value) return setCVar('autoInteract', value) end
     function walkToBody(wanted)
         if not wanted or bodyDone ~= targetSeq then bodyDone = nil end
         wanted = wanted and not bodyDone and LOOT.enabled and LOOT.walk
         if wanted and before == nil then
-            local ok, value = read((C_CVar and C_CVar.GetCVar) or GetCVar, 'autoInteract')
+            local ok, value = getCVar('autoInteract')
             if ok and set('1') then before = value or '0' end
         elseif not wanted and before ~= nil then
             if set(before) then before = nil end
         end
     end
-    function handlers.PLAYER_LOGOUT() walkToBody(false) end
+    function handlers.PLAYER_LOGOUT()
+        walkToBody(false)
+        openNearest(false, false)
+    end
 end
 
 local function markKeysDirty() keysDirty = true end
@@ -709,6 +731,12 @@ local function collect()
         end
     end
     walkToBody(v.target_dead == YES and v.player_dead == 0 and v.combat == 0)
+    openNearest(v.combat == 1, v.player_dead == 0)
+    v.target_loot = UNKNOWN
+    if v.target_dead == YES then
+        local ok, guid = read(UnitGUID, 'target')
+        if ok and guid then v.target_loot = tri(CanLootUnit, guid) end
+    end
     v.shadowform, v.shield = shadowformState(), shieldState()
     v.inner_fire, v.fortitude = buffFor('inner_fire'), buffFor('fortitude')
     v.drinking = flag(hasBuff('Drink') == YES or hasBuff('Refreshment') == YES)
@@ -808,6 +836,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.6.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.7.0: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

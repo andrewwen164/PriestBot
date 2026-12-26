@@ -1,4 +1,4 @@
-# PriestBot 1.6
+# PriestBot 1.7
 
 Plays a level 40 Shadow Priest in WoW Forever: finds a target, walks into range, runs the rotation,
 loots, rests and repeats. It can patrol a route you recorded.
@@ -62,6 +62,10 @@ the enemy was last seen and tries to loot on the way. That needs a readable posi
 and moving forward. It gives up after 25 seconds, when something blocks the way, or when you are attacked.
 **Walk to the body** on the Looting screen turns this off.
 
+If another enemy attacks before a body is looted, PriestBot goes back to it after the fight, for up to two
+minutes. For that the addon turns on WoW's Interact Key for two minutes after each fight, which opens the
+nearest body without selecting it, and then puts your settings back.
+
 The rules live in the addon, so after changing them type `/reload`. The addon switches off WoW's own Auto
 Loot, which you can turn on again in WoW if you stop using this. If an item does not fit or cannot
 be read, PriestBot says so and looting pauses until your bags change.
@@ -76,7 +80,7 @@ be read, PriestBot says so and looting pauses until your bags change.
 | When | Press |
 |---|---|
 | Before a pull | Rest if low, then Shadowform, Inner Fire, Fortitude, Power Word: Shield |
-| In a fight, when the shield broke and Weakened Soul is gone | Power Word: Shield, unless saving mana or finishing with the wand |
+| In a fight, when Weakened Soul is gone | Power Word: Shield, unless saving mana or finishing with the wand |
 | Always first | Mind Blast when ready |
 | | Shadow Word: Pain when missing |
 | Below 90% health | Vampiric Embrace |

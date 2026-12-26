@@ -32,11 +32,11 @@ DEFAULT_REACTION_S = .8
 HIDDEN_COOLDOWN_S = {"mind_blast": 8, "devouring_plague": 24, "vampiric_embrace": 30,
                      "sw_death": 18, "shield": 4, "psychic_scream": 30}
 WEAKENED_SOUL_S = 15.0
-SHIELD_S = 30.0
 IN_RANGE_WALK_S = .3      # walk on a little, because the enemy may step back
 STUCK_S = 15.0
 NO_TARGET_STOP_S = 300.0
 MAX_IGNORED = 10
+TOO_FAR_S = 10.0          # Mind Flay reaches less far than the rest, and casters stay away
 MAX_TURNS = 8
 MAX_UNREACHABLE = 12      # in a row, then something is wrong
 WALKING_TAB_S = .75       # how often to look for enemies while walking
@@ -81,7 +81,6 @@ class ShadowEngine:
         self.locked: dict[str, float] = {}   # action -> do not try before
         self.failures: dict[str, int] = {}
         self.shielded_at = NEVER
-        self.hurt_at = NEVER                 # last time health went down
         self.near_since: float | None = None  # in range while still walking there
         self.resting = False
         self.healing = False
@@ -165,7 +164,7 @@ class ShadowEngine:
             elif not engaged:
                 self._skip(s)
             elif s.error == "range":
-                self._lock(action, now + 1.5)  # Mind Flay reaches less far than the rest
+                self._lock(action, now + (TOO_FAR_S if action == "mind_flay" else 1.5))
             else:
                 self.offense_after = now + 1.5
                 self.los_errors += 1
@@ -184,10 +183,8 @@ class ShadowEngine:
         if self.pulled and (s.target_dead or s.target_exists is False):
             self.pulled = False
             self.looter.killed(s, now)
-        if s.hp < old.hp - .003:
-            self.hurt_at = now
         if s.loot_seq != old.loot_seq:
-            self.looter.finish()  # looted
+            self.looter.looted()
         if s.target_seq != old.target_seq:
             self._new_target(now, s.target_hp)
             self.looter.seen = None
@@ -235,7 +232,7 @@ class ShadowEngine:
         elif p.action == "wand":
             self._lock("wand", now + 5)  # a second press could switch it off
         elif p.action == "last_target":
-            self.looter.finish()
+            self._lock("last_target", now + 5)
         else:
             self.ignored += 1
             self._lock(p.action, now + 1)
@@ -293,7 +290,7 @@ class ShadowEngine:
         else:
             self.healing = False
             self.passed_over = 0
-            prep = (self.looter.step(s, can, self._can_walk_to_loot, now)
+            prep = (self.looter.step(s, can, self._can_walk_to_loot, self._rested(s), now)
                     or self.looter.stop_walking(keys) or self._prepare(s, can, now))
             if prep:
                 return prep
@@ -326,10 +323,6 @@ class ShadowEngine:
         return (can("shield") and s.shield is not True
                 and now - self.shielded_at >= WEAKENED_SOUL_S)
 
-    def _shield_is_gone(self, s: State, now: float) -> bool:
-        """WoW may hide buffs in a fight. But while the shield holds, health does not drop."""
-        return s.shield is False or self.hurt_at > self.shielded_at or now - self.shielded_at > SHIELD_S
-
     def _survive(self, s: State, can, now: float) -> Decision | None:
         cfg = self.cfg
         # Fear first: it stops the damage and leaves time to heal.
@@ -348,6 +341,9 @@ class ShadowEngine:
             if can("shadowform"):
                 return Decision("shadowform", "Leaving Shadowform to heal")
         return None
+
+    def _rested(self, s: State) -> bool:
+        return not self.resting and s.mana >= self.cfg.rest_mana_below and s.hp >= self.cfg.rest_health_below
 
     def _prepare(self, s: State, can, now: float) -> Decision | None:
         """Out of combat: rest first, then buffs."""
@@ -385,7 +381,9 @@ class ShadowEngine:
         return None
 
     def _search(self, s: State, can, now: float) -> Decision:
-        if s.combat and s.target_seq != self.skip_seq and now - self.target_lost_at < (3 if now - self.looter.killed_at < 3 else 1.5):
+        # Another enemy that attacks is worth looking for at once.
+        wait = .5 if s.attackers else 3 if now - self.looter.killed_at < 3 else 1.5
+        if s.combat and s.target_seq != self.skip_seq and now - self.target_lost_at < wait:
             return Decision(None, "Target down, checking whether combat is over")
         if now - self.no_target_since > NO_TARGET_STOP_S:
             return Decision(None, "No enemy found for five minutes", stop=True)
@@ -507,8 +505,7 @@ class ShadowEngine:
         if not (has_wand and s.target_hp <= cfg.wand_finish_below):
             spend = not self.saving_mana
             # Hits delay Mind Blast and cut Mind Flay short, unless a shield takes them.
-            if (engaged and spend and cfg.shield_in_fight and self._shield_is_gone(s, now)
-                    and self._shield_available(s, can, now)):
+            if engaged and spend and cfg.shield_in_fight and self._shield_available(s, can, now):
                 return Decision("shield", "Protecting your casts")
             if spend and can("mind_blast"):
                 return Decision("mind_blast", "Mind Blast is ready")

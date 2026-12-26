@@ -119,3 +119,28 @@ def test_stopping_the_bot_stops_the_walk(on_the_way):
     bot.stop.set()
     bot.run()
     assert game.going_to is None
+
+
+@pytest.mark.parametrize("latency", [.05, .3])
+def test_goes_back_to_bodies_left_during_a_chain_of_attacks(latency):
+    """Seen in a real recording: three of nine bodies were left when the next enemy attacked."""
+    cfg = Config()
+    game = World([(26, 6)], rules=cfg, loot=LOOT, ambush=2, latency=latency)
+    play(game, 300, cfg=cfg, motor=game)
+    assert game.kills == 3 and game.bodies == []
+    assert game.cvars["SoftTargetInteract"] == "1" and game.cvars["autoInteract"] == "0" and not game.held
+
+
+def test_without_the_interact_key_old_bodies_are_left_soon():
+    cfg = Config()
+    game = World([(26, 6)], rules=cfg, loot=LOOT, ambush=5, soft=False)
+    bot = play(game, 300, cfg=cfg, motor=game)
+    assert game.kills == 6 and bot.engine.looter.misses == 3
+    assert not bot.engine.looter.waiting and not game.held
+
+
+def test_an_empty_body_is_not_walked_to():
+    cfg = Config()
+    game = World([(28, 0)], rules=cfg)
+    play(game, 60, cfg=cfg, motor=game)
+    assert game.kills == 1 and game.path == []

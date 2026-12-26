@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from priestbot.config import Config
-from priestbot.engine import NEVER, ShadowEngine
+from priestbot.engine import ShadowEngine
 from priestbot.protocol import ACTIONS, COOLDOWN_ACTIONS, State
 
 KEYS = {a: "x" for a in ACTIONS}
@@ -158,15 +158,22 @@ def test_stat_food_is_not_wasted_if_it_gives_no_buff():
     assert eaten == 2
 
 
-def test_a_shield_that_still_holds_is_not_replaced():
+def test_mind_flay_is_not_repeated_out_of_range():
     e = ShadowEngine(Config())
-    held = replace(FIGHT, shield=None, hp=.9)
-    decide(held, engine=e)
-    e.pulled, e.shielded_at = True, 80.0  # Weakened Soul ended at 95
-    assert decide(held, engine=e, now=100.1).action == "mind_blast"
-    assert decide(replace(held, hp=.85), engine=e, now=100.2).action == "shield"
-    e.hurt_at = NEVER
-    assert decide(replace(held, hp=.85), engine=e, now=111.0).action == "shield"
+    busy = replace(FIGHT, ready=without("mind_blast", "devouring_plague"))
+    decide(busy, engine=e, now=99.0)
+    e.pain_until = 1000
+    e.pressed("mind_flay", busy, 100.0)
+    far = replace(busy, error="range", error_seq=1)
+    assert [decide(far, engine=e, now=now).action for now in (100.1, 103.0, 109.0)] == ["wand"] * 3
+
+
+def test_looks_at_once_for_another_attacker():
+    e = ShadowEngine(Config())
+    decide(FIGHT, engine=e)
+    alone = replace(FIGHT, target_exists=False, target_dead=None, target_attackable=None, target_hp=0, attackers=1)
+    decide(alone, engine=e, now=100.1)
+    assert decide(alone, engine=e, now=100.7).action == "next_target"
 
 
 def test_walks_a_little_into_range():
@@ -179,3 +186,17 @@ def test_walks_a_little_into_range():
     assert d.walk
     assert decide(near, keys, engine=e, now=101.0).walk
     assert not decide(near, keys, engine=e, now=101.4).walk
+
+
+def test_the_shield_goes_up_before_mind_flay_at_full_health():
+    """Seen in a real recording: hits came through while the health bar still showed 100%."""
+    e = ShadowEngine(Config())
+    e.shielded_at = 90.0
+    busy = replace(FIGHT, ready=without("mind_blast", "devouring_plague", "pain"), hp=1.0, shield=None)
+    assert decide(busy, engine=e, now=100.0).action == "mind_flay"
+    assert decide(busy, engine=e, now=105.5).action == "shield"
+
+
+def test_the_shield_goes_up_when_an_enemy_attacks_first():
+    e = ShadowEngine(Config())
+    assert decide(replace(FIGHT, shield=None), engine=e).action == "shield"

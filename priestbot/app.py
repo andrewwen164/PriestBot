@@ -279,8 +279,8 @@ class App:
             return change
         box = ui.card(page)
         self._switch_row(box, "Loot my kills", "", self.cfg.loot, flag("loot"))
-        self._switch_row(box, "Walk to the body", "Uses WoW's click-to-move, which the addon turns on only while a dead "
-                         "enemy is selected.", self.cfg.loot_walk, flag("loot_walk"))
+        self._switch_row(box, "Walk to the body", "Also goes back to bodies left behind when another enemy attacked. "
+                         "The addon turns on click-to-move and the Interact Key only for this.", self.cfg.loot_walk, flag("loot_walk"))
         box = ui.card(page)
         ui.label(box, "Always take", 11, bold=True).pack(fill="x")
         self._switch_row(box, "Money", "", self.cfg.loot_money, flag("loot_money"))

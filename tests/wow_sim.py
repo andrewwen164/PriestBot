@@ -106,7 +106,7 @@ class Game:
         self.bags_full, self.drop_target = bags_full, drop_target
         self.window = None          # the open loot window
         self.corpse = None
-        self.cvars = {"autoInteract": "0", "nameplateShowEnemies": "1"}
+        self.cvars = {"autoInteract": "0", "SoftTargetInteract": "1", "SoftTargetInteractArc": "0", "nameplateShowEnemies": "1"}
         self.auto_loot, self.item_info = "1", {}
         self.taken, self.bad_interacts = [], 0
         self.attackers = None       # overrides what the nameplates show
@@ -378,7 +378,7 @@ class World(Game):
     SPEED, REACH, SEES = 7.0, 30.0, 40.0
     KEYS = {"TURNLEFT": "LEFT", "TURNRIGHT": "RIGHT", "MOVEFORWARD": "W", "JUMP": "SPACE"}
 
-    def __init__(self, mobs=(), walls=(), show_position=True, click_to_move=True, **options):
+    def __init__(self, mobs=(), walls=(), show_position=True, click_to_move=True, ambush=0, soft=True, **options):
         self.mobs = [list(mob) for mob in mobs]
         self.walls = walls              # (x, y, radius)
         self.show_position = show_position
@@ -387,6 +387,8 @@ class World(Game):
         self.click_to_move = click_to_move  # whether this client walks to a body by itself
         self.body = self.going_to = None
         self.selected = None
+        self.ambush, self.soft = ambush, soft  # enemies that attack right after a kill; the Interact Key exists
+        self.bodies = []                # [x, y, items] not looted yet
         self.path, self.jumped = [], 0
         self.walking = False
         super().__init__(**options)
@@ -395,6 +397,8 @@ class World(Game):
         old = g.GetBindingKey
         g.GetBindingKey = wrap(lambda command: self.KEYS.get(command) or old(command))
         g.UnitPosition = wrap(lambda _: (self.x, self.y, 0, 530) if self.show_position else None)
+        g.UnitGUID = wrap(lambda _: "guid")
+        g.CanLootUnit = wrap(lambda _: self.body in self.bodies)
         g.GetPlayerFacing = wrap(lambda: self.facing % tau)
         g.C_Spell.IsSpellInRange = wrap(lambda *_: self.distance() <= self.REACH if self.target else None)
         self.plate = self.lua.eval("(function() local p = CreateFrame('Frame'); p.UnitFrame = CreateFrame('Frame', nil, p);"
@@ -435,13 +439,16 @@ class World(Game):
         else:
             if key == "w":
                 self.going_to = None
-            elif key == "f" and self.corpse and self.mob <= 0:
+            elif key == "f" and not self.target:
+                if self.soft and self.cvars["SoftTargetInteract"] == "3" and not self.combat:
+                    self.later(self.latency, self._open_loot)
+            elif key == "f" and self.mob <= 0 and self.body in self.bodies:
                 if hypot(self.body[0] - self.x, self.body[1] - self.y) <= 5:
                     super().press(key)
                 elif self.click_to_move and self.cvars["autoInteract"] == "1":
-                    self.going_to = self.body
+                    self.going_to = self.body[:2]
                 else:
-                    self.fire("UI_ERROR_MESSAGE", 1, "You are too far away!")
+                    pass  # the real client says nothing here
             else:
                 super().press(key)
 
@@ -450,7 +457,31 @@ class World(Game):
         super()._hit(damage)
         if self.kills > kills:
             self.mobs = [m for m in self.mobs if m is not self.selected]
-            self.body = self.selected
+            self.body = [*self.selected, self.corpse]
+            if self.corpse:
+                self.bodies.append(self.body)
+            if self.ambush:
+                self.ambush -= 1
+                self.hp = self.mana = 1.0  # so that a long chain can be survived
+                self.combat = True
+                self.target = False
+                self.mobs.append([self.x + 2 * cos(self.facing), self.y + 2 * sin(self.facing)])
+                self.fire("PLAYER_TARGET_CHANGED")
+
+    def _open_loot(self):
+        """With no body selected, the Interact Key takes the nearest one."""
+        near = [b for b in self.bodies if hypot(b[0] - self.x, b[1] - self.y) <= 5]
+        chosen = self.body if self.target and self.body in near else near[0] if near else None
+        if chosen:
+            self.bodies.remove(chosen)
+            self.corpse = chosen[2]
+            super()._open_loot()
+
+    def _close_loot(self):
+        super()._close_loot()
+        if self.target and self.mob <= 0:  # WoW drops an empty body as the target
+            self.target = False
+            self.fire("PLAYER_TARGET_CHANGED")
 
     def advance(self, dt):
         if "w" in self.held:

@@ -11,7 +11,7 @@ from math import tau
 
 import numpy as np
 
-PROTOCOL = 7
+PROTOCOL = 1  # 3 bits, and never 0, which a black screen would show
 ACTIONS = (
     "mind_blast", "pain", "mind_flay", "devouring_plague", "vampiric_embrace",
     "sw_death", "shield", "heal", "shadowform", "inner_fire", "fortitude",
@@ -34,7 +34,7 @@ FIELDS = (
     ("target_seq", 4),
     ("loot_open", 1), ("loot_blocked", 1), ("loot_seq", 4), ("loot_rules", 12),
     ("in_range", 2), ("target_on_me", 2), ("attackers", 3), ("near", 3), ("nameplates", 2),
-    ("well_fed", 2),
+    ("well_fed", 2), ("target_loot", 2),
     ("pos_ok", 1), ("pos_x", 19), ("pos_y", 19), ("map_id", 12), ("facing", 10),
     ("key_index", 5), ("key_mods", 3), ("key_code", 6),
     ("checksum", 8),
@@ -49,7 +49,7 @@ BOOLS = ("gcd", "casting", "channeling", "wanding", "combat", "typing", "moving"
          "player_dead", "drinking", "eating", "loot_open", "loot_blocked")
 TRISTATES = ("target_exists", "target_dead", "target_attackable",
              "shadowform", "shield", "inner_fire", "fortitude",
-             "in_range", "target_on_me", "nameplates", "well_fed")
+             "in_range", "target_on_me", "nameplates", "well_fed", "target_loot")
 TILES_PER_ROW, TILE_COUNT, TILE, STEP, TILES_Y = 14, 70, 8, 10, 39
 BAR_ROWS = {"hp": 14, "mana": 22, "target_hp": 30}
 STRIP_WIDTH, STRIP_HEIGHT = 160, 88
@@ -108,6 +108,7 @@ class State:
     near: int | None = None           # of those, how many stand within 8 yards
     nameplates: bool | None = None    # enemy nameplates are switched on
     well_fed: bool | None = None
+    target_loot: bool | None = None   # the dead target holds something for you
     pose: Pose | None = None
     key_action: str = ACTIONS[0]
     key: str | None = None  # key bound to key_action, or None if none was found
