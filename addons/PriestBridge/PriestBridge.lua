@@ -1,4 +1,4 @@
--- PriestBridge v1.7.1: draws game state as a small strip of pixels for PriestBot.
+-- PriestBridge v1.7.2: draws game state as a small strip of pixels for PriestBot.
 -- It presses no keys, targets nothing and reads no restricted value: anything the
 -- client marks secret is reported as "unknown". The one thing it does besides
 -- drawing the strip and a marker on your target's nameplate is pick items from an open loot window, following the rules below.
@@ -380,6 +380,7 @@ local lootOpen, lootBlocked, lootSeq = false, false, 0
 local bodyDone -- the selected body has been looted
 do
     local started, waitingFor, visit = false, nil, 0
+    local noRoom = {} -- slots of this window that do not fit into the bags
 
     -- true or false, or nil if the client does not say what the item is
     local function wanted(slot)
@@ -410,21 +411,25 @@ do
         if next(LOOT.ids) and not id then return nil end
         return false
     end
-    local function takeNext()
+    local takeNext
+    -- Leave this item, but take the rest: money always fits, and other items may stack.
+    local function leaveSlot()
+        noRoom[waitingFor], waitingFor = true, nil
+        lootBlocked = true
+        takeNext()
+    end
+    function takeNext()
         local ok, count = read(GetNumLootItems)
         local unreadable = not ok or type(count) ~= 'number'
         for slot = 1, unreadable and 0 or count do
-            local take = wanted(slot)
+            local take = not noRoom[slot] and wanted(slot)
             if take == nil then unreadable = true end
             if take then
                 waitingFor = slot
                 local thisVisit = visit
                 pcall(LootSlot, slot)
                 C_Timer.After(2, function()
-                    if visit == thisVisit and waitingFor == slot then
-                        lootBlocked = true -- most likely the bags are full
-                        pcall(CloseLoot)
-                    end
+                    if visit == thisVisit and waitingFor == slot then leaveSlot() end
                 end)
                 return
             end
@@ -446,6 +451,14 @@ do
         end
     end
     handlers.LOOT_READY, handlers.LOOT_OPENED = opened, opened
+    local otherErrors = handlers.UI_ERROR_MESSAGE
+    function handlers.UI_ERROR_MESSAGE(id, message)
+        if waitingFor and not secret(message) and message == (ERR_INV_FULL or 'Inventory is full.') then
+            leaveSlot()
+        else
+            otherErrors(id, message)
+        end
+    end
     function handlers.LOOT_SLOT_CLEARED(slot)
         if waitingFor and slot == waitingFor then
             waitingFor = nil
@@ -463,6 +476,7 @@ do
             bodyDone = targetSeq
         end
         lootOpen, started, waitingFor, visit = false, false, nil, visit + 1
+        noRoom = {}
     end
     -- WoW's own Auto Loot would take everything before the rules apply.
     function handlers.CVAR_UPDATE()
@@ -836,6 +850,6 @@ SlashCmdList.PRIESTBRIDGE = function(msg)
         print('PriestBridge global cooldown source: ' ..
             (cooldownActive(61304) == nil and 'timed from your casts (client value hidden)' or 'game client'))
     else
-        print('PriestBridge v1.7.1: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
+        print('PriestBridge v1.7.2: /pb keys | gcd | show | hide | bottomright | bottomleft | topright | topleft')
     end
 end

@@ -223,3 +223,12 @@ def test_a_passed_over_target_is_fought_when_there_is_no_other(on_me):
     decisions = [decide(close, engine=e, now=100.5 + i / 10) for i in range(30)]
     assert not any(d.action == "turn" for d in decisions)
     assert decisions[-1].action == "mind_blast"
+
+
+@pytest.mark.parametrize("hp, killed", [(.8, False), (.1, True)])
+def test_a_target_that_was_only_deselected_is_not_a_kill(hp, killed):
+    e = ShadowEngine(Config())
+    decide(replace(FIGHT, target_hp=hp), engine=e)
+    e.pulled = True
+    decide(replace(FIGHT, target_exists=False, target_dead=None, target_hp=0, target_seq=1), engine=e, now=100.1)
+    assert e.looter.waiting is killed

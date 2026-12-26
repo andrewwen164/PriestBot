@@ -186,7 +186,8 @@ class ShadowEngine:
             return
         if self.pulled and (s.target_dead or s.target_exists is False):
             self.pulled = False
-            self.looter.killed(s, now)
+            if s.target_dead or old.target_hp < .5:  # otherwise the player only let go of it
+                self.looter.killed(s, now)
         if s.loot_seq != old.loot_seq:
             self.looter.looted()
         if s.target_seq != old.target_seq:

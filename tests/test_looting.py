@@ -26,11 +26,14 @@ def test_looting_switched_off():
     assert game.taken == [] and game.window is None and game.kills >= 2
 
 
-def test_full_bags_do_not_stop_the_fight():
+@pytest.mark.parametrize("full", [True, "silent"])
+def test_full_bags_still_get_the_money_of_every_kill(full):
+    """Seen in a real recording: after one full bag, five kills were not looted at all."""
     cfg = Config()
-    game = Game(rules=cfg, loot=LOOT, bags_full=True)
-    bot = play(game, 90, cfg=cfg)
-    assert game.kills >= 3 and game.window is None
+    game = Game(rules=cfg, loot=[("Green Belt", 2), ("Quest Paw", 1), ("coin", 0)], bags_full=full)
+    bot = play(game, 120, cfg=cfg)
+    assert game.kills >= 4 and game.window is None
+    assert set(game.taken) == {"coin"} and len(game.taken) >= game.kills - 1
     assert sum("bags" in str(v) for k, v in bot.out if k == "log") == 1
 
 

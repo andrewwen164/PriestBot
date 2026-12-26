@@ -206,7 +206,11 @@ class Game:
         self.fire(name, "player", "guid", spell_id)
 
     def _take(self, slot):
-        if self.window and self.window[slot - 1] and not self.bags_full:
+        if self.window and self.window[slot - 1]:
+            if self.bags_full and self.window[slot - 1][0] != "coin":
+                if self.bags_full != "silent":
+                    self.fire("UI_ERROR_MESSAGE", 3, "Inventory is full.")
+                return
             self.taken.append(self.window[slot - 1][0])
             self.window[slot - 1] = None
             self.fire("LOOT_SLOT_CLEARED", slot)

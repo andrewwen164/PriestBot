@@ -97,7 +97,7 @@ class Looter:
                     self.opened_at = now
                 if now - self.opened_at < OPEN_LIMIT_S:
                     return Decision(None, "Looting")
-            elif not self.cfg.loot or not s.loot_rules or s.loot_blocked or not can("interact"):
+            elif not self.cfg.loot or not s.loot_rules or not can("interact"):
                 self.bodies.clear()
                 return None
             elif s.target_exists and not s.target_dead:

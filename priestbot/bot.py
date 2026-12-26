@@ -63,7 +63,7 @@ class Bot:
         self.walk_key: str | None = None  # held down right now
         self.keys = KeyMap(cfg.keys, found)
         self.announced = False
-        self.bags_full = False
+        self.bags_full_at = float("-inf")  # when we last said so
         self.suggested: str | None = None
         self.lost_since: float | None = None
         self.lost_logged = False
@@ -141,9 +141,9 @@ class Bot:
             if self.live and "next_target" not in keys:
                 self.emit("log", "Bind a key to Target Nearest Enemy, or the bot cannot pick targets.")
         decision = self.engine.decide(state, keys, now)
-        if state.loot_blocked and not self.bags_full:
-            self.emit("log", "Some loot was left behind. Your bags are probably full. Looting waits until they change.")
-        self.bags_full = state.loot_blocked
+        if state.loot_blocked and now - self.bags_full_at > 300:
+            self.bags_full_at = now
+            self.emit("log", "Some loot was left behind. Your bags are probably full. Money and what still fits is taken.")
         if not decision.walk:
             self._walk(None)
         if decision.stop:

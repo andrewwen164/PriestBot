@@ -68,7 +68,7 @@ nearest body without selecting it, and then puts your settings back.
 
 The rules live in the addon, so after changing them type `/reload`. The addon switches off WoW's own Auto
 Loot, which you can turn on again in WoW if you stop using this. If an item does not fit or cannot
-be read, PriestBot says so and looting pauses until your bags change.
+be read, PriestBot says so, leaves that item and takes the rest, such as the money.
 
 ## Discord
 
