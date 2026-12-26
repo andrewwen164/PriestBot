@@ -187,6 +187,8 @@ def decode(rgb: np.ndarray, marker: Marker | None = None) -> tuple[State, Marker
         raw[name] = sum(bit << i for i, bit in enumerate(bits[at:at + size]))
         at += size
     if raw["checksum"] != expected:
+        if raw["version"] not in (0, PROTOCOL):  # the tiles of an older addon mean something else
+            raise BridgeNotFound("WoW is still running an older PriestBridge. Type /reload in WoW.")
         raise BridgeNotFound("The PriestBridge strip failed its check. Is something covering it?")
     if raw["version"] != PROTOCOL:
         raise BridgeNotFound("PriestBridge is a different version. Reinstall it, then type /reload.")

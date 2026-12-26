@@ -58,6 +58,17 @@ def test_covered_strip_is_rejected():
         decode(image * 0)
 
 
+def test_an_older_addon_asks_for_a_reload(monkeypatch):
+    """After an update WoW keeps the old addon, with other fields, until /reload."""
+    game = Game()
+    game.advance(.05)
+    image = game.screenshot()
+    monkeypatch.setattr(protocol, "PROTOCOL", protocol.PROTOCOL + 1)
+    monkeypatch.setattr(protocol, "FIELDS", tuple(f for f in protocol.FIELDS if f[0] != "target_loot"))
+    with pytest.raises(BridgeNotFound, match="/reload"):
+        decode(image)
+
+
 @pytest.mark.parametrize("key, hidden", [("1", False), ("1", True), ("2", False), ("2", True)])
 def test_global_cooldown_length(key, hidden):
     """1.5 s from the press. Mind Blast also casts for 1.5 s, so no wait is left after it."""
